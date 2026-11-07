@@ -192,7 +192,7 @@ const REDACTIONS: [RegExp, string][] = [
   // URL 里的账号密码
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, `$1${MASK}@`],
   // NAME=value / NAME: value / "name": "value"，name 像密钥
-  [new RegExp(`(["']?${SECRET_NAME}["']?\\s*[:=]\\s*)(["']?)[^\\s"',]{4,}\\2`, 'gi'), `$1$2${MASK}$2`],
+  [new RegExp(`(?<![A-Za-z0-9_.-])(["']?${SECRET_NAME}["']?\\s*[:=]\\s*)(["']?)[^\\s"',]{4,}\\2`, 'gi'), `$1$2${MASK}$2`],
 ]
 
 /** 遮蔽输出中的密钥：先按已知密钥值精确替换，再按常见格式兜底。 */
@@ -203,25 +203,74 @@ export function redactSecrets(text: string, known: readonly string[] = []): stri
   return out
 }
 
-/** 按 UTF-8 字节截断（不拆字符）。 */
-function clip(text: string, limit: number): string {
+export interface ClippedOutput {
+  text: string
+  truncated: boolean
+  outputBytes: number
+  omittedBytes: number
+}
+
+/** 保留开头与结尾，字节预算含截断标记，两个边界均避开 UTF-8 continuation bytes。 */
+export function clipOutput(text: string, limit = OUTPUT_LIMIT): ClippedOutput {
+  if (!Number.isInteger(limit) || limit < 32) throw new RangeError('output limit must be an integer >= 32')
   const buf = Buffer.from(text, 'utf8')
-  if (buf.length <= limit) return text
-  return `${buf.subarray(0, limit).toString('utf8').replace(/�$/, '')}\n…[truncated]`
+  if (buf.length <= limit) return { text, truncated: false, outputBytes: buf.length, omittedBytes: 0 }
+  const marker = '\n…[truncated]…\n'
+  const budget = limit - Buffer.byteLength(marker)
+  let head = Math.ceil(budget / 2)
+  let tail = buf.length - Math.floor(budget / 2)
+  while (head > 0 && (buf[head]! & 0xc0) === 0x80) head--
+  while (tail < buf.length && (buf[tail]! & 0xc0) === 0x80) tail++
+  return {
+    text: `${buf.subarray(0, head).toString('utf8')}${marker}${buf.subarray(tail).toString('utf8')}`,
+    truncated: true, outputBytes: buf.length, omittedBytes: tail - head,
+  }
 }
 
 export interface ExecOutcome {
   exit: string
   stdout: string
   stderr: string
+  cwd?: string
+  elapsedMs?: number
+  /** execFile 的 maxBuffer 已中止捕获；可显示尾部仅指已捕获的数据。 */
+  captureTruncated?: boolean
 }
 
-/**
- * exec 结果直接回显在命令卡片里（不进模型）：stdout + stderr 合计截断到 16KB；
- * 非零退出/超时在末尾附 `exit=N`；成功且无输出时为空串，由界面显示「没有输出」提示。
- */
+export const execOutput = (o: ExecOutcome): ClippedOutput => clipOutput(`${o.stdout}${o.stderr}`.replace(/\s+$/, ''))
+
+/** 元数据仅在提供时附加；旧调用的短输出/退出码格式保持不变。 */
 export function formatExecResult(o: ExecOutcome): string {
-  const output = clip(`${o.stdout}${o.stderr}`.replace(/\s+$/, ''), OUTPUT_LIMIT)
-  if (o.exit === '0') return output
-  return output === '' ? `exit=${o.exit}` : `${output}\nexit=${o.exit}`
+  const output = execOutput(o)
+  const parts = output.text === '' ? [] : [output.text]
+  if (o.captureTruncated) parts.push('[capture truncated: process output exceeded maxBuffer]')
+  if (o.cwd !== undefined) parts.push(`cwd=${o.cwd}`)
+  if (o.elapsedMs !== undefined) parts.push(`elapsed=${Math.max(0, Math.round(o.elapsedMs))}ms`)
+  if (o.exit !== '0') parts.push(`exit=${o.exit}`)
+  return parts.join('\n')
+}
+
+export type CommandSource = 'global' | 'workspace'
+export interface CommandStatus {
+  index?: number
+  name: string
+  configured: true
+  configuredNames: string[]
+  activeNames: string[]
+  conflicts: string[]
+  status: 'active' | 'partial' | 'conflict' | 'inactive'
+  source: CommandSource
+  entries: { name: string; configured: true; active: boolean; conflict: boolean }[]
+}
+
+/** 状态保留配置主名，即使主名冲突而别名成功，身份也不会随注册结果改变。 */
+export function commandStatus(cmd: SlashCommand, activeNames: readonly string[], conflicts: readonly string[], source: CommandSource = 'global'): CommandStatus {
+  const configuredNames = expandNames(cmd)
+  const enabled = configuredNames.filter(n => activeNames.includes(n))
+  const occupied = configuredNames.filter(n => conflicts.includes(n))
+  return {
+    name: cmd.name, configured: true, configuredNames, activeNames: enabled, conflicts: occupied, source,
+    status: enabled.length === configuredNames.length ? 'active' : enabled.length ? 'partial' : occupied.length ? 'conflict' : 'inactive',
+    entries: configuredNames.map(name => ({ name, configured: true, active: enabled.includes(name), conflict: occupied.includes(name) })),
+  }
 }

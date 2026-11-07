@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  composeAlias, composePrompt, execArgs, expandNames, formatExecResult, redactSecrets, scrubEnv, secretValues, validateConfig, OUTPUT_LIMIT,
+  clipOutput, commandStatus, composeAlias, composePrompt, execArgs, expandNames, formatExecResult, redactSecrets, scrubEnv, secretValues, validateConfig, OUTPUT_LIMIT,
 } from '../lib/core.js'
 
 const prompt = { name: 'review', aliases: ['rv'], description: 'd', type: 'prompt', prompt: 'p $ARGUMENTS' }
@@ -85,7 +85,9 @@ test('exec result: output echoed as-is, exit appended only on failure, capped at
   assert.equal(formatExecResult({ exit: 'timeout(SIGTERM)', stdout: '', stderr: '' }), 'exit=timeout(SIGTERM)')
   const big = formatExecResult({ exit: '1', stdout: '好'.repeat(20000), stderr: 'E' })
   assert.ok(Buffer.byteLength(big) <= OUTPUT_LIMIT + 32)
-  assert.match(big, /\[truncated\]\nexit=1$/)
+  assert.match(big, /\[truncated\]/)
+  assert.match(big, /E\nexit=1$/)
+  assert.ok(!big.includes('�'))
 })
 
 test('alias: validation normalizes target and rejects bad/self targets', () => {
@@ -139,6 +141,46 @@ test('redaction: known values and common secret formats are masked, ordinary tex
   }
   assert.equal(redactSecrets('using sk-abcdefghijklmnop1234 now'), 'using sk-*** now')
   assert.match(out, /main 3f2a1b9 fix: keyboard layout; token count 42/)
+})
+
+test('UTF-8 head/tail clipping retains final diagnostics within its full byte budget', () => {
+  const text = `START ${'🌕界'.repeat(20000)} END`
+  const clipped = clipOutput(text)
+  assert.equal(clipped.truncated, true)
+  assert.equal(clipped.outputBytes, Buffer.byteLength(text))
+  assert.ok(clipped.omittedBytes > 0)
+  assert.ok(clipped.text.startsWith('START '))
+  assert.ok(clipped.text.endsWith(' END'))
+  assert.ok(!clipped.text.includes('�'))
+  assert.ok(Buffer.byteLength(clipped.text) <= OUTPUT_LIMIT)
+  assert.deepEqual(clipOutput('small'), { text: 'small', truncated: false, outputBytes: 5, omittedBytes: 0 })
+  assert.throws(() => clipOutput('x', 1), /limit/)
+})
+
+test('exec metadata and capture truncation are explicit while old format stays compatible', () => {
+  assert.equal(formatExecResult({ exit: '0', stdout: '', stderr: '', cwd: '/workspace', elapsedMs: 12.6 }), 'cwd=/workspace\nelapsed=13ms')
+  const text = formatExecResult({ exit: 'ERR', stdout: 'head', stderr: '', captureTruncated: true })
+  assert.match(text, /capture truncated/)
+  assert.match(text, /exit=ERR$/)
+})
+
+test('entry statuses retain configured command identity when only aliases activate', () => {
+  const state = commandStatus(prompt, ['rv'], ['review'])
+  assert.equal(state.name, 'review')
+  assert.equal(state.status, 'partial')
+  assert.deepEqual(state.entries, [
+    { name: 'review', configured: true, active: false, conflict: true },
+    { name: 'rv', configured: true, active: true, conflict: false },
+  ])
+  assert.equal(commandStatus(prompt, [], []).status, 'inactive')
+  assert.equal(commandStatus(prompt, [], ['review', 'rv']).status, 'conflict')
+  assert.equal(commandStatus(prompt, ['review', 'rv'], [], 'workspace').source, 'workspace')
+})
+
+test('redaction handles a multi-megabyte unbroken output token', { timeout: 2000 }, () => {
+  const text = 'x'.repeat(4 * 1024 * 1024)
+  assert.equal(redactSecrets(text), text)
+  assert.equal(redactSecrets('DB_PASSWORD=hunter22'), 'DB_PASSWORD=***')
 })
 
 test('passEnv: validated as env var names', () => {

@@ -1,0 +1,461 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { build } from 'esbuild'
+import { mkdtemp, mkdir, readFile, writeFile, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+
+// Bundle the real host entry with only the model-message factory stubbed.
+const bundle = await build({ entryPoints: ['src/index.ts'], bundle: true, write: false, platform: 'node', format: 'esm', plugins: [{
+  name: 'host-fixture', setup(b) {
+    b.onResolve({ filter: /^@deepseek-ai\/dsh-llm$/ }, () => ({ path: 'llm', namespace: 'fixture' }))
+    b.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'export const createUserMessage = x => x' }))
+  },
+}] })
+const { apply, inject } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`)
+const hostBundle = await build({ entryPoints: ['src/host.ts'], bundle: true, write: false, platform: 'node', format: 'esm' })
+const { execFailureExit, isCommandConflict, SnapshotStore } = await import(`data:text/javascript;base64,${Buffer.from(hostBundle.outputFiles[0].text).toString('base64')}`)
+const command = name => ({ name, description: name, type: 'prompt', prompt: 'hello' })
+
+async function fixture(t, initial = [command('old')]) {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-slash-test-'))
+  assert.ok(resolve(dir).startsWith(resolve(tmpdir()) + '/dsh-slash-test-'))
+  const file = join(dir, 'slash-commands.json')
+  await writeFile(file, JSON.stringify({ commands: initial }))
+  const prior = process.env.DSH_HOME
+  process.env.DSH_HOME = dir
+  const registered = new Map()
+  const scoped = new Map()
+  const agents = new Map()
+  const routes = new Map()
+  const cleanups = []
+  const listeners = new Map()
+  const emit = name => { for (const fn of listeners.get(name) ?? []) fn() }
+  const ctx = {
+    on(name, fn) { const list = listeners.get(name) ?? []; list.push(fn); listeners.set(name, list) },
+    commands: {
+      register(def) {
+        if (registered.has(def.name)) throw new Error(`command "${def.name}" is already registered`)
+        registered.set(def.name, def)
+        emit('commands/change')
+        return () => { registered.delete(def.name); emit('commands/change') }
+      },
+      find: (agent, name) => scoped.get(agent)?.get(name) ?? registered.get(name),
+    },
+    agents: { get: id => agents.get(id) },
+    connection: { fetch: { register(route) { routes.set(route.path, route.fetch); return async () => {} } } },
+    logger: { warn() {} },
+    effect(fn) { cleanups.push(fn()) },
+  }
+  const dispose = () => { for (const fn of cleanups.splice(0)) fn?.() }
+  t.after(async () => {
+    dispose()
+    if (prior === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prior
+    await rm(dir, { recursive: true, force: true })
+  })
+  apply(new Proxy(ctx, {
+    get(target, key, receiver) {
+      if (['commands', 'connection', 'workingDirectory', 'agents'].includes(key) && !inject.includes(key)) {
+        throw new Error(`cannot get property "${key}" without inject`)
+      }
+      return Reflect.get(target, key, receiver)
+    },
+  }))
+  const read = async () => (await routes.get('/api/dsh-slash-command/read')()).json()
+  const save = (commands, revision) => routes.get('/api/dsh-slash-command/save')(new Request('http://localhost/api/dsh-slash-command/save', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ commands, revision }),
+  }))
+  const request = (path, body) => routes.get(`/api/dsh-slash-command/${path.split('?')[0]}`)(new Request(`http://localhost/api/dsh-slash-command/${path}`, body === undefined ? {} : {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }))
+  const agent = (id = 'session-1', cwd = dir) => {
+    const agent = { session: { id }, steer() {} }
+    const entries = new Map()
+    scoped.set(agent, entries)
+    agents.set(id, agent)
+    agent.cwd = cwd
+    ctx.workingDirectory = { ensure: async a => a.cwd ?? dir }
+    agent.ctx = { plugin(plugin) {
+      const names = []
+      const dispose = async () => { for (const name of names) entries.delete(name); emit('commands/change') }
+      const scope = Promise.resolve().then(() => plugin.apply({ commands: { register(def) {
+        if (entries.has(def.name)) throw new Error(`command "${def.name}" is already registered in this scope`)
+        entries.set(def.name, def)
+        names.push(def.name)
+        emit('commands/change')
+        return () => { entries.delete(def.name); emit('commands/change') }
+      } } }))
+      scope.dispose = dispose
+      return scope
+    } }
+    return agent
+  }
+  return { dir, file, ctx, registered, scoped, routes, request, agent, read, save, dispose }
+}
+
+test('workspace service is declared and shell runs in the session directory', async t => {
+  assert.ok(inject.includes('workingDirectory'))
+  const f = await fixture(t, [{ name: 'pwd', description: 'pwd', type: 'exec', command: 'pwd' }])
+  const agent = {}
+  f.ctx.workingDirectory = { ensure: async received => {
+    assert.equal(received, agent)
+    return f.dir
+  } }
+  await f.read()
+  const result = await f.registered.get('pwd').handler({ agent, rawInput: '', signal: new AbortController().signal })
+  assert.equal(result.kind, 'success')
+  assert.ok(result.text.startsWith(`${f.dir}\ncwd=${f.dir}\nelapsed=`))
+  assert.match(result.text, /elapsed=\d+ms$/)
+})
+
+test('save requires revision and concurrent writes do not overwrite each other', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  assert.equal((await f.save([], undefined)).status, 428)
+  const results = await Promise.all([f.save([command('first')], revision), f.save([command('second')], revision)])
+  assert.deepEqual(results.map(r => r.status), [200, 409])
+  assert.deepEqual([...f.registered.keys()], ['first'])
+  assert.equal((await f.read()).commands[0].name, 'first')
+  assert.deepEqual(await readdir(f.dir), ['slash-commands.json'])
+})
+
+test('occupied names are skipped while free commands and aliases activate', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  const builtin = { name: 'builtin' }
+  f.registered.set('builtin', builtin)
+  const response = await f.save([command('new'), { ...command('builtin'), aliases: ['free'] }], revision)
+  assert.equal(response.status, 200)
+  assert.deepEqual((await response.json()).conflicts, ['builtin'])
+  assert.equal(f.registered.get('builtin'), builtin)
+  assert.deepEqual([...f.registered.keys()].sort(), ['builtin', 'free', 'new'])
+  assert.deepEqual((await f.read()).activeCommands.map(c => c.name), ['new', 'free'])
+  assert.deepEqual(await readdir(f.dir), ['slash-commands.json'])
+})
+
+test('unexpected registration failures roll back and preserve disk', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  const original = await readFile(f.file, 'utf8')
+  const register = f.ctx.commands.register
+  f.ctx.commands.register = def => {
+    if (def.name === 'broken') throw new Error('registration failed')
+    return register(def)
+  }
+  assert.equal((await f.save([command('new'), command('broken')], revision)).status, 500)
+  assert.deepEqual([...f.registered.keys()], ['old'])
+  assert.equal(await readFile(f.file, 'utf8'), original)
+})
+
+test('external file edits invalidate the client revision', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  await writeFile(f.file, JSON.stringify({ commands: [command('external')] }))
+  assert.equal((await f.save([], revision)).status, 409)
+  assert.equal((await f.read()).commands[0].name, 'external')
+})
+
+test('workspace lookup failures return errors instead of executing in process.cwd', async t => {
+  const f = await fixture(t, [{ name: 'pwd', description: 'pwd', type: 'exec', command: 'pwd' }])
+  await f.read()
+  const handler = f.registered.get('pwd').handler
+  const invocation = { agent: {}, rawInput: '', signal: new AbortController().signal }
+  const result = await handler(invocation)
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /working directory/)
+  f.ctx.workingDirectory = { ensure: async () => { throw new Error('lookup failed') } }
+  assert.match((await handler(invocation)).text, /lookup failed/)
+})
+
+test('explicit non-directory cwd fails before execution', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  assert.equal((await f.save([{ name: 'pwd', description: 'pwd', type: 'exec', command: 'pwd', cwd: f.file }], revision)).status, 200)
+  const result = await f.registered.get('pwd').handler({ agent: {}, rawInput: '', signal: new AbortController().signal })
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /not a directory/)
+})
+
+test('invalid hot reload preserves active commands and recovers after correction', async t => {
+  const f = await fixture(t)
+  await f.read()
+  // Let directory-watch initialization complete before exercising file events.
+  await new Promise(resolve => setTimeout(resolve, 30))
+  await writeFile(f.file, JSON.stringify({ commands: [{ name: 'bad' }] }))
+  await new Promise(resolve => setTimeout(resolve, 450))
+  assert.deepEqual([...f.registered.keys()], ['old'])
+  assert.match((await f.read()).activationError, /required/)
+  await writeFile(f.file, JSON.stringify({ commands: [command('fixed')] }))
+  await new Promise(resolve => setTimeout(resolve, 450))
+  assert.deepEqual([...f.registered.keys()], ['fixed'])
+  assert.equal((await f.read()).activationError, undefined)
+})
+
+test('conflict adapter recognizes structured codes and exact current host diagnostics only', () => {
+  for (const error of [
+    new Error('command "x" is already registered'),
+    new Error('command "x" is already registered in this scope'),
+    new Error('command "x" is already registered (for a per-agent variant, mount a command-injected plugin under that agent\'s `agent.ctx`)'),
+    { code: 'COMMAND_CONFLICT', commandName: 'x' },
+    { code: 'COMMAND_ALREADY_REGISTERED' },
+  ]) assert.equal(isCommandConflict(error, 'x'), true)
+  for (const error of [null, 'command "x" is already registered', { message: 'command "x" is already registered unexpectedly' },
+    { code: 'COMMAND_CONFLICT', commandName: 'other' }, new Error('command "other" is already registered'), new Error('registration failed')]) {
+    assert.equal(isCommandConflict(error, 'x'), false)
+  }
+})
+
+test('exec exit classification distinguishes cancellation, output limits, timeout and spawn errors', () => {
+  assert.equal(execFailureExit({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', killed: true }, false), 'output-limit')
+  assert.equal(execFailureExit({ code: 'ABORT_ERR', killed: true }, true), 'cancelled')
+  assert.equal(execFailureExit({ code: 9, killed: true }, true), 'cancelled')
+  assert.equal(execFailureExit({ killed: true, signal: 'SIGTERM' }, false), 'timeout(SIGTERM)')
+  assert.equal(execFailureExit({ code: 'ENOENT' }, false), 'spawn(ENOENT)')
+  assert.equal(execFailureExit({ code: 'EACCES' }, false), 'spawn(EACCES)')
+  assert.equal(execFailureExit({ code: 3 }, false), '3')
+})
+
+test('read and save expose per-command and per-entry activation state', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  f.registered.set('occupied', { name: 'occupied' })
+  const response = await f.save([{ ...command('occupied'), aliases: ['free'] }, command('yes')], revision)
+  const saved = await response.json()
+  assert.deepEqual(saved.activationErrors, [])
+  assert.deepEqual(saved.commandStatuses.map(s => [s.name, s.status]), [['occupied', 'partial'], ['yes', 'active']])
+  assert.deepEqual(saved.commandStatuses[0].activeNames, ['free'])
+  assert.deepEqual((await f.read()).commandStatuses, saved.commandStatuses)
+  await writeFile(f.file, JSON.stringify({ commands: [{ name: 'invalid' }] }))
+  const invalid = await f.read()
+  assert.ok(invalid.activationErrors.some(e => e.index === 0 && e.field === 'description'))
+  assert.equal(invalid.commandStatuses[0].name, 'invalid')
+  assert.equal(invalid.commandStatuses[0].status, 'inactive')
+})
+
+test('completed snapshots use real session/command identity and omit executable content', async t => {
+  const f = await fixture(t, [{ name: 'show', aliases: ['s'], description: 'Show pwd', type: 'exec', command: 'pwd' }])
+  await f.read()
+  const agent = f.agent('actual-session')
+  const result = await f.registered.get('s').handler({ agent, commandId: 'actual-command', rawInput: 'secret-arguments', signal: new AbortController().signal })
+  assert.equal(result.kind, 'success')
+  const response = await f.request('snapshot?commandId=actual-command')
+  assert.equal(response.status, 200)
+  const { snapshot } = await response.json()
+  assert.equal(snapshot.sessionId, 'actual-session')
+  assert.equal(snapshot.commandId, 'actual-command')
+  assert.equal(snapshot.entryName, 's')
+  assert.equal(snapshot.name, 'show')
+  assert.equal(snapshot.type, 'exec')
+  assert.equal(snapshot.exec.cwd, f.dir)
+  assert.equal(snapshot.exec.truncated, false)
+  assert.ok(snapshot.exec.elapsedMs >= 0)
+  assert.ok(snapshot.completedAt >= snapshot.startedAt)
+  assert.equal(snapshot.outcome, 'success')
+  assert.equal(snapshot.command, undefined)
+  assert.equal(snapshot.prompt, undefined)
+  assert.ok(!JSON.stringify(snapshot).includes('secret-arguments'))
+  const persisted = new SnapshotStore(join(f.dir, 'slash-command-snapshots'))
+  assert.deepEqual(await persisted.read('actual-session', 'actual-command'), snapshot)
+  assert.equal((await f.request('snapshot?commandId=missing')).status, 404)
+  assert.equal((await f.request('snapshot?commandId=actual-command&sessionId=other')).status, 404)
+})
+
+test('snapshots persist old command identity after edits and detect ambiguous pairing ids', async t => {
+  const f = await fixture(t, [command('first')])
+  await f.read()
+  const one = f.agent('one')
+  await f.registered.get('first').handler({ agent: one, commandId: 'shared-id', rawInput: '', signal: new AbortController().signal })
+  await f.save([command('second')], (await f.read()).revision)
+  assert.equal((await (await f.request('snapshot?commandId=shared-id')).json()).snapshot.name, 'first')
+  await f.registered.get('second').handler({ agent: f.agent('two'), commandId: 'shared-id', rawInput: '', signal: new AbortController().signal })
+  assert.equal((await f.request('snapshot?commandId=shared-id')).status, 409)
+  assert.equal((await (await f.request('snapshot?commandId=shared-id&sessionId=one')).json()).snapshot.name, 'first')
+})
+
+test('snapshot storage failure does not change command execution or require invented lifecycle ids', async t => {
+  const f = await fixture(t, [command('prompt')])
+  await f.read()
+  await writeFile(join(f.dir, 'slash-command-snapshots'), 'occupied')
+  let count = 0
+  const agent = { session: { id: 'real-session' }, steer() { count++ } }
+  const handler = f.registered.get('prompt').handler
+  assert.equal((await handler({ agent, commandId: 'real-id', rawInput: '', signal: new AbortController().signal })).kind, 'success')
+  assert.equal((await handler({ agent, rawInput: '', signal: new AbortController().signal })).kind, 'success')
+  assert.equal(count, 2)
+})
+
+test('aborted invocation does not steer a prompt', async t => {
+  const f = await fixture(t, [command('prompt')])
+  await f.read()
+  let steered = false
+  const signal = AbortSignal.abort(new Error('cancelled'))
+  await assert.rejects(f.registered.get('prompt').handler({ agent: { steer() { steered = true } }, rawInput: '', signal }), /cancelled/)
+  assert.equal(steered, false)
+})
+
+test('alias execution retains outer snapshot identity and captures underlying exec metadata', async t => {
+  const f = await fixture(t, [
+    { name: 'shell', description: 'shell', type: 'exec', command: 'printf ok' },
+    { name: 'shortcut', description: 'shortcut', type: 'alias', target: '/shell' },
+  ])
+  await f.read()
+  const result = await f.registered.get('shortcut').handler({ agent: f.agent(), commandId: 'alias-id', rawInput: '', signal: new AbortController().signal })
+  assert.equal(result.kind, 'success')
+  const { snapshot } = await (await f.request('snapshot?commandId=alias-id')).json()
+  assert.equal(snapshot.type, 'alias')
+  assert.equal(snapshot.entryName, 'shortcut')
+  assert.equal(snapshot.exec.exit, '0')
+})
+
+test('exec exposes head and tail, exit failure, cwd, timing and truncation snapshot', async t => {
+  const f = await fixture(t, [{ name: 'large', description: 'large', type: 'exec', command: "printf BEGIN; printf 'x%.0s' {1..20000}; printf END >&2; exit 3" }])
+  await f.read()
+  const result = await f.registered.get('large').handler({ agent: f.agent(), commandId: 'large-id', rawInput: '', signal: new AbortController().signal })
+  assert.equal(result.kind, 'error')
+  assert.ok(result.text.startsWith('BEGIN'))
+  assert.match(result.text, /\[truncated\]/)
+  assert.match(result.text, /END\ncwd=/)
+  assert.match(result.text, /elapsed=\d+ms\nexit=3$/)
+  const { snapshot } = await (await f.request('snapshot?commandId=large-id')).json()
+  assert.equal(snapshot.exec.truncated, true)
+  assert.ok(snapshot.exec.omittedBytes > 0)
+})
+
+test('real exec output-limit and timeout remain distinct failure outcomes', async t => {
+  const f = await fixture(t, [
+    { name: 'overflow', description: 'overflow', type: 'exec', command: "head -c 5000000 /dev/zero | tr '\\0' x" },
+    { name: 'slow', description: 'slow', type: 'exec', command: 'sleep 1', timeoutMs: 50 },
+  ])
+  await f.read()
+  const agent = f.agent()
+  const signal = new AbortController().signal
+  const overflow = await f.registered.get('overflow').handler({ agent, commandId: 'overflow-id', rawInput: '', signal })
+  assert.equal(overflow.kind, 'error')
+  assert.match(overflow.text, /capture truncated/)
+  assert.match(overflow.text, /exit=output-limit$/)
+  const { snapshot } = await (await f.request('snapshot?commandId=overflow-id')).json()
+  assert.equal(snapshot.exec.captureTruncated, true)
+  assert.equal(snapshot.exec.exit, 'output-limit')
+  const slow = await f.registered.get('slow').handler({ agent, rawInput: '', signal })
+  assert.match(slow.text, /exit=timeout\(SIGTERM\)$/)
+})
+
+test('workspace config is opt-in, scoped, revision-checked and lower precedence than host/global', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await f.read()
+  await mkdir(join(f.dir, '.dsh'))
+  const projectFile = join(f.dir, '.dsh', 'slash-commands.json')
+  await writeFile(projectFile, JSON.stringify({ commands: [command('local'), { ...command('old'), aliases: ['extra'] }, command('builtin')] }))
+  f.registered.set('builtin', { name: 'builtin' })
+  const read = await (await f.request('project?sessionId=session-1')).json()
+  assert.equal(read.enabled, false)
+  assert.equal(f.ctx.commands.find(agent, 'local'), undefined)
+  assert.equal((await f.request('project/enable', { sessionId: 'session-1' })).status, 428)
+  assert.equal((await f.request('project/enable', { sessionId: 'session-1', revision: 'stale' })).status, 409)
+  const enabled = await (await f.request('project/enable', { sessionId: 'session-1', revision: read.revision })).json()
+  assert.equal(enabled.enabled, true)
+  assert.deepEqual(enabled.commandStatuses.map(s => [s.name, s.status]), [['local', 'active'], ['old', 'partial'], ['builtin', 'conflict']])
+  assert.ok(f.ctx.commands.find(agent, 'local'))
+  assert.equal(f.ctx.commands.find({}, 'local'), undefined)
+  assert.equal((await f.read()).commands[0].name, 'old')
+  const saved = await f.save([command('newglobal')], (await f.read()).revision)
+  assert.equal(saved.status, 200)
+  assert.equal(f.ctx.commands.find(agent, 'local'), undefined)
+  assert.equal(JSON.parse(await readFile(projectFile, 'utf8')).commands[0].name, 'local')
+})
+
+test('new host registrations invalidate projects while separate project scopes stay isolated', async t => {
+  const f = await fixture(t)
+  const one = f.agent('one')
+  const two = f.agent('two')
+  await f.read()
+  await mkdir(join(f.dir, '.dsh'))
+  await writeFile(join(f.dir, '.dsh', 'slash-commands.json'), JSON.stringify({ commands: [command('local')] }))
+  for (const sessionId of ['one', 'two']) {
+    const config = await (await f.request(`project?sessionId=${sessionId}`)).json()
+    await f.request('project/enable', { sessionId, revision: config.revision })
+  }
+  assert.ok(f.ctx.commands.find(one, 'local'))
+  assert.ok(f.ctx.commands.find(two, 'local'))
+  f.ctx.commands.register({ name: 'host-new', description: 'new', handler() { return { kind: 'success' } } })
+  await f.read()
+  assert.equal(f.ctx.commands.find(one, 'local'), undefined)
+  assert.equal(f.ctx.commands.find(two, 'local'), undefined)
+})
+
+test('workspace changes invalidate approved bytes and cwd rather than executing changed files', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await f.read()
+  await mkdir(join(f.dir, '.dsh'))
+  const projectFile = join(f.dir, '.dsh', 'slash-commands.json')
+  await writeFile(projectFile, JSON.stringify({ commands: [command('local')] }))
+  const first = await (await f.request('project?sessionId=session-1')).json()
+  await f.request('project/enable', { sessionId: 'session-1', revision: first.revision })
+  const handler = f.ctx.commands.find(agent, 'local').handler
+  await writeFile(projectFile, JSON.stringify({ commands: [{ ...command('local'), prompt: 'changed' }] }))
+  const result = await handler({ agent, rawInput: '', signal: new AbortController().signal })
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /changed/)
+  const changed = await (await f.request('project?sessionId=session-1')).json()
+  assert.equal(changed.enabled, false)
+  assert.equal(changed.needsReload, true)
+  assert.equal(f.ctx.commands.find(agent, 'local'), undefined)
+  await f.request('project/enable', { sessionId: 'session-1', revision: changed.revision })
+  agent.cwd = join(f.dir, '.dsh')
+  const moved = await (await f.request('project?sessionId=session-1')).json()
+  assert.equal(moved.enabled, false)
+  assert.equal(moved.exists, false)
+})
+
+test('workspace endpoints validate bodies and explicit disable removes scoped names', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await f.read()
+  await mkdir(join(f.dir, '.dsh'))
+  await writeFile(join(f.dir, '.dsh', 'slash-commands.json'), JSON.stringify({ commands: [command('local')] }))
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  await f.request('project/enable', { sessionId: 'session-1', revision: config.revision })
+  assert.equal((await f.request('project/disable', { sessionId: 'session-1' })).status, 200)
+  assert.equal(f.ctx.commands.find(agent, 'local'), undefined)
+  assert.equal((await f.request('project/enable', null)).status, 400)
+  assert.equal((await f.request('project?sessionId=missing')).status, 400)
+  const response = await f.routes.get('/api/dsh-slash-command/project/enable')(new Request('http://localhost/api/dsh-slash-command/project/enable', {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: 'http://foreign' }, body: '{}',
+  }))
+  assert.equal(response.status, 403)
+})
+
+test('global save rejects lookalike JSON types and leaves disk unchanged', async t => {
+  const f = await fixture(t)
+  await f.read()
+  const before = await readFile(f.file, 'utf8')
+  const response = await f.routes.get('/api/dsh-slash-command/save')(new Request('http://localhost/api/dsh-slash-command/save', {
+    method: 'POST', headers: { 'content-type': 'application/json-evil' }, body: '{}',
+  }))
+  assert.equal(response.status, 415)
+  assert.equal(await readFile(f.file, 'utf8'), before)
+})
+
+test('project enable rejects invalid config without changing global configuration', async t => {
+  const f = await fixture(t)
+  f.agent()
+  await f.read()
+  await mkdir(join(f.dir, '.dsh'))
+  await writeFile(join(f.dir, '.dsh', 'slash-commands.json'), '{')
+  const read = await (await f.request('project?sessionId=session-1')).json()
+  assert.equal(read.errors[0].code, 'type')
+  assert.equal((await f.request('project/enable', { sessionId: 'session-1', revision: read.revision })).status, 400)
+  assert.deepEqual([...f.registered.keys()], ['old'])
+})
+
+test('disposing during startup leaves no registrations and rejects later saves', async t => {
+  const f = await fixture(t)
+  f.dispose()
+  const { revision } = await f.read()
+  assert.equal(f.registered.size, 0)
+  assert.equal((await f.save([command('late')], revision)).status, 500)
+  assert.equal(f.registered.size, 0)
+})

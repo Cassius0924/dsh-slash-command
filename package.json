@@ -47,13 +47,15 @@
   },
   "files": [
     "lib",
+    "docs",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test test/*.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:browser": "node test/browser.mjs",
     "prepare": "node build.mjs"
   },
   "license": "MIT",
@@ -66,10 +68,13 @@
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
+    "@playwright/test": "1.61.1",
     "@types/node": "^24.0.0",
     "@types/react": "^18.2.0",
+    "@types/react-dom": "^18.3.7",
     "esbuild": "^0.25.0",
     "react": "^18.2.0",
+    "react-dom": "^18.3.1",
     "typescript": "^5.6.0"
   },
   "publishConfig": {

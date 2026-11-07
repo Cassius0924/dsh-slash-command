@@ -1,98 +1,70 @@
-/**
- * 会话里的 Hermes 式呈现：自定义命令先显示成一条用户气泡（`/name args`），结果作为回复显示在下方。
- *
- * - 气泡：额外注册一个 Conversation Definition，把本插件命令的 `command/run` 映射成原生 `user` 节点。
- *   非 command 节点会让聊天视图进入 active，所以在「新会话」页执行也能切到对话，不再静默跑掉。
- * - 回复：在 `conversation.chat.commandview` 按命令名接管原本的单行命令卡；prompt 型由 steer 出的
- *   用户消息承担展示，这里不画东西。
- */
-import { memo, type ReactElement } from 'react'
+import { memo, useState, type ReactElement } from 'react'
 import type { LocaleKey } from './locales.ts'
-
 type T = (key: LocaleKey, params?: Record<string, unknown>) => string
-
 export type CommandType = 'prompt' | 'exec' | 'alias'
-
-interface CommandNode {
+export interface Snapshot {
   commandId: string
-  seq: number
-  time: number
-  name: string | null
-  args: string | null
-  outcome: null | { kind: 'success' | 'error'; text?: string }
+  sessionId: string
+  entryName: string
+  type: CommandType
+  source: 'global' | 'workspace'
+  completedAt?: number
+  exec?: { cwd: string; elapsedMs: number; truncated: boolean; exit?: string; outputBytes?: number; omittedBytes?: number }
 }
-
-interface RunEvent { type: string; seq: number; time: number; data: { commandId: unknown; name?: unknown; args?: unknown } }
+interface RunEvent { type: string; seq: number; time: number; data: { commandId: unknown; name?: unknown; args?: unknown; kind?: unknown; text?: unknown } }
 interface Match { event: RunEvent; location: unknown }
-interface NodeContext { key: string; id: string; state?: Echo; start?: Match; matches: readonly Match[] }
-interface Echo { name: string; args: string; seq: number; time: number; commandId: string }
-
-/** 斜杠命令按回车后的原样文本。 */
-const lineOf = (name: string, args: string | null): string => `/${name}${args ?? ''}`.trimEnd()
-
-/**
- * 用户气泡的 Definition。`types` 在调用时读取，名单变化后重新注册即可让历史重新匹配。
- * @param types - 当前配置里的命令名/别名 → 类型。
- */
-export function echoDefinition(types: ReadonlyMap<string, CommandType>) {
+interface State { name: string; args: string; seq: number; time: number; commandId: string; outcome: null | { kind: 'success' | 'error'; text?: string } }
+interface NodeContext { key: string; id: string; state?: State; start?: Match; matches: readonly Match[] }
+export const lineOf = (name: string, args: string): string => `/${name}${args && !/^\s/.test(args) ? ' ' : ''}${args}`.trimEnd()
+/** Only confirmed execution snapshots claim events; legacy and non-plugin commands keep the host renderer. */
+export function snapshotDefinition(snapshots: ReadonlyMap<string, Snapshot>, discover: (id: string, completed: boolean) => void) {
   return {
-    kind: 'dsh-slash-command.echo',
-    target: 'chat',
+    kind: 'dsh-slash-command.snapshot', target: 'chat',
     match: (event: RunEvent) => {
-      if (event.type !== 'command/run' || typeof event.data.name !== 'string') return null
-      const type = types.get(event.data.name)
-      return type === 'exec' || type === 'alias' ? { id: String(event.data.commandId), role: 'start' as const } : null
+      if (event.type !== 'command/run' && event.type !== 'command/done') return null
+      const id = String(event.data.commandId)
+      discover(id, event.type === 'command/done')
+      if (!snapshots.has(id)) return null
+      return { id, role: event.type === 'command/run' ? 'start' as const : 'update' as const, exclusive: true as const }
     },
-    start: (_context: NodeContext, match: Match): Echo => ({
-      name: String(match.event.data.name),
-      args: typeof match.event.data.args === 'string' ? match.event.data.args : '',
-      seq: match.event.seq,
-      time: match.event.time,
-      commandId: String(match.event.data.commandId),
-    }),
-    update: (context: NodeContext & { state: Echo }) => context.state,
+    start: (_context: NodeContext, match: Match): State => ({ name: String(match.event.data.name ?? ''), args: typeof match.event.data.args === 'string' ? match.event.data.args : '', seq: match.event.seq, time: match.event.time, commandId: String(match.event.data.commandId), outcome: null }),
+    update: (context: NodeContext & { state: State }, match: Match): State => ({ ...context.state, outcome: { kind: match.event.data.kind === 'error' ? 'error' : 'success', text: typeof match.event.data.text === 'string' ? match.event.data.text : undefined } }),
     buildViewNode: (context: NodeContext) => {
-      const s = context.state
-      if (s === undefined) return null
-      return {
-        key: context.key,
-        kind: 'user',
-        id: context.id,
-        target: 'chat',
-        // 紧贴在同一事件的命令节点之前
-        anchorSeq: s.seq - 0.5,
-        location: context.start?.location ?? context.matches[0]?.location ?? { kind: 'unresolved' },
-        visibility: 'visible',
-        groupTree: undefined,
-        data: {
-          kind: 'user',
-          messageId: `dsh-slash-command:${s.commandId}`,
-          seq: s.seq,
-          time: s.time,
-          content: [{ type: 'text', text: lineOf(s.name, s.args) }],
-          source: { kind: 'user' },
-        },
+      const done = context.matches.find(m => m.event.type === 'command/done')
+      const s = context.state ?? (done ? { name: '', args: '', seq: done.event.seq, time: done.event.time, commandId: String(done.event.data.commandId), outcome: { kind: done.event.data.kind === 'error' ? 'error' as const : 'success' as const, text: typeof done.event.data.text === 'string' ? done.event.data.text : undefined } } : undefined)
+      if (!s) return null
+      const snapshot = snapshots.get(s.commandId)
+      if (!snapshot) return null
+      return { key: context.key, id: context.id, kind: 'dsh-slash-command.result', target: 'chat', anchorSeq: s.seq,
+        location: context.start?.location ?? context.matches[0]?.location ?? { kind: 'unresolved' }, visibility: 'visible', groupTree: undefined,
+        data: { ...s, snapshot },
       }
     },
   }
 }
 
-/**
- * exec/alias 的回复：失败显示为错误色。成功但无输出时，exec 同 Hermes 显示「命令没有返回任何输出」，
- * alias 转发的目标命令本就可能不回文字，不显示。
- */
-export function makeReply(t: T, noteEmpty: boolean) {
-  return memo(function SlashCommandReply({ node }: { node: CommandNode }): ReactElement | null {
-    const outcome = node.outcome
-    if (outcome === null) return <p className="dsc-reply dsc-reply-muted" role="status">{t('running')}</p>
-    const text = outcome.text ?? ''
-    if (text === '') return noteEmpty ? <p className="dsc-reply dsc-reply-muted">{t('noOutput')}</p> : null
-    const error = outcome.kind === 'error'
-    return text.includes('\n')
-      ? <pre className="dsc-reply dsc-reply-block" data-error={error || undefined}>{text}</pre>
-      : <p className="dsc-reply" data-error={error || undefined}>{text}</p>
+export function outputForSnapshot(text: string, snapshot: Snapshot): string {
+  if (!snapshot.exec) return text
+  const { cwd, elapsedMs, exit } = snapshot.exec
+  const suffix = `cwd=${cwd}\nelapsed=${elapsedMs}ms${exit && exit !== '0' ? `\nexit=${exit}` : ''}`
+  return text.endsWith(suffix) ? text.slice(0, -suffix.length).replace(/\n$/, '') : text
+}
+export function makeSnapshotReply(t: T) {
+  return memo(function SnapshotReply({ node }: { node: { data: State & { snapshot: Snapshot } } }): ReactElement | null {
+    const { snapshot, outcome, name, args } = node.data
+    const [copyStatus, setCopyStatus] = useState('')
+    if (snapshot.type === 'prompt' && outcome?.kind !== 'error') return null
+    const text = outputForSnapshot(outcome?.text ?? '', snapshot)
+    return <div className="dsc-command-result">
+      <p className="dsc-reply dsc-mono">{lineOf(name || snapshot.entryName, args)}</p>
+      {snapshot.exec && <p className="dsc-meta"><span>cwd: {snapshot.exec.cwd}</span><span>{(snapshot.exec.elapsedMs / 1000).toFixed(2)}s</span>{snapshot.exec.exit !== undefined && <span>exit: {snapshot.exec.exit}</span>}<span>{snapshot.source}</span></p>}
+      {outcome === null ? <p className="dsc-reply-muted" role="status">{t('running')}</p>
+        : text ? <pre className="dsc-reply dsc-reply-block" data-error={outcome.kind === 'error' || undefined}>{text}</pre>
+        : snapshot.type === 'exec' ? <p className="dsc-reply-muted">{t('noOutput')}</p> : null}
+      {snapshot.exec?.truncated && <p className="dsc-warn">{t('truncated')}</p>}
+      {text && <div className="dsc-meta"><button type="button" className="dsc-btn dsc-secondary dsc-compact" onClick={() => {
+        void navigator.clipboard.writeText(text).then(() => setCopyStatus(t('copied'))).catch(() => setCopyStatus(t('copyFailed')))
+      }}>{t('copyOutput')}</button><span role="status">{copyStatus}</span></div>}
+    </div>
   })
 }
-
-/** prompt 型：steer 出的用户消息就是展示，原单行卡片不再显示。 */
-export const Hidden = (): null => null

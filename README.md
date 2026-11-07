@@ -1,64 +1,102 @@
 # dsh-slash-command
 
 [![npm](https://img.shields.io/npm/v/dsh-slash-command?color=cb3837&logo=npm)](https://www.npmjs.com/package/dsh-slash-command)
-[![license](https://img.shields.io/npm/l/dsh-slash-command?color=blue)](./LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](<LICENSE>)
 
-给 [DSH](https://github.com/deepseek-ai)（DeepSeek Harness）加自定义斜杠命令，对标 Hermes 的 `quick_commands`：
+为 DeepSeek Harness（DSH）提供自定义斜杠命令。将常用提示词、本地脚本和命令转发统一配置，在会话中通过 `/命令名` 调用。
 
-- **Prompt 型**：`/review 只看 src` → 把预设 prompt 发给模型，`$ARGUMENTS` 替换为命令后的参数。
-- **Shell 型**：`/log 5` → 在本机直接执行，像 Hermes 一样在会话里显示为「你的命令气泡 + 输出回复」（无输出时提示「命令没有返回任何输出」），**不经过模型、不消耗 token**。
-- **转发型（alias）**：`/c` → 转发到另一条斜杠命令（如 `/compact`），可带固定参数。
-- 支持别名，在「设置 → 自定义命令」里增删改，保存即生效，无需重启。
+## 功能
 
-## 安装
+| 类型 | 用途 | 调用示例 |
+| --- | --- | --- |
+| **Prompt** | 展开预设提示词并发送给模型 | `/rv 重点检查错误处理` |
+| **Shell** | 在会话工作目录执行脚本，直接显示结果，不触发模型回合 | `/recent 5` |
+| **转发** | 调用其他斜杠命令，可附带固定参数 | `/c` → `/compact` |
+
+- **可视化管理**：新增、编辑、复制命令，预览参数展开；配置保存后立即生效。
+- **冲突保护**：保留宿主和其他插件的命令，跳过重复入口；逐条显示生效状态与可用别名。
+- **编辑保护**：检测多窗口保存冲突，保留未保存草稿；支持 `Ctrl/⌘ + S` 保存、`Esc` 取消。
+- **执行反馈**：显示工作目录、耗时和退出状态，支持复制输出；长输出保留开头与结尾。
+- **项目配置**：为指定会话启用项目专用命令，不影响个人配置。
+
+![浅色模式下的命令管理界面，包含生效状态与命名冲突提示](<docs/images/commands-light.png>)
+
+*本文截图由实际插件组件在浅色主题下渲染，使用示例配置与输出，不包含私人会话信息。*
+
+## 安装与使用
 
 ```sh
 dsh plugin --profile web add dsh-slash-command
 ```
 
-已验证宿主版本：`0.2.1-rc.3`。
+1. 打开 **设置 → 自定义命令**，选择“新增命令”。
+2. 填写名称、描述和对应内容，可在“预览参数展开”中检查结果。
+3. 保存后，在会话输入框输入 `/命令名` 或别名调用。
 
-## 配置
+Shell 类型依赖 `/bin/bash`。当前开发版本已在 DSH `0.2.2-rc.1` 验证；其他版本建议先检查宿主兼容性。
 
-配置存放在 `$DSH_HOME/slash-commands.json`（默认 `~/.dsh/slash-commands.json`），设置页和手改文件都可以：
+### 参数预览
+
+Prompt 与转发类型使用 `$ARGUMENTS` 接收完整参数。Shell 类型还可使用 `$1`、`$2`、`"$@"`，按空白拆分参数；引号不参与分组。预览仅展示展开结果，不执行命令。
+
+![Prompt 编辑与参数展开预览](<docs/images/preview-light.png>)
+
+### 执行结果
+
+Shell 结果直接显示在会话中，不经过模型。命令成功但无输出时显示提示；超时、取消、输出超限和启动失败分别标记。
+
+![Shell 命令的输出、工作目录、耗时与退出状态](<docs/images/execution-light.png>)
+
+## 配置示例
+
+个人配置保存在 `$DSH_HOME/slash-commands.json`，默认位置为 `~/.dsh/slash-commands.json`。除设置页外，也可直接编辑配置文件。
 
 ```json
-{"commands":[
-  {"name":"review","aliases":["rv"],"description":"审查当前改动","type":"prompt",
-   "prompt":"审查 `git diff` 的全部改动。$ARGUMENTS"},
-  {"name":"branch","description":"当前分支","type":"exec",
-   "command":"git rev-parse --abbrev-ref HEAD","cwd":"workspace","timeoutMs":30000},
-  {"name":"log","description":"最近提交","type":"exec","command":"git log --oneline -n \"${1:-10}\""},
-  {"name":"c","description":"压缩上下文","type":"alias","target":"/compact"}
-]}
+{
+  "commands": [
+    {
+      "name": "review-diff",
+      "aliases": ["rv"],
+      "description": "审查当前 Git 改动",
+      "type": "prompt",
+      "prompt": "审查 git diff，按严重程度列出问题。重点关注：$ARGUMENTS"
+    },
+    {
+      "name": "recent",
+      "description": "查看最近提交",
+      "type": "exec",
+      "command": "git log --oneline -n \"${1:-5}\""
+    },
+    {
+      "name": "c",
+      "description": "压缩上下文",
+      "type": "alias",
+      "target": "/compact"
+    }
+  ]
+}
 ```
 
-`name`/别名需匹配 `^[a-z][a-z0-9_-]*$`；`cwd` 为 `workspace`（当前会话目录）或绝对路径；`timeoutMs` 默认 30000，上限 600000；`passEnv` 见下方「安全」。
+名称与别名须以小写字母开头，仅包含 `a–z`、`0–9`、`-`、`_`。Shell 默认使用会话工作目录，超时为 30 秒，可在高级选项中调整。
 
-参数（命令名后面的文字）：
+项目配置放在会话工作目录的 `.dsh/slash-commands.json`，格式相同。在设置页选择会话、检查内容并确认后启用。宿主及个人命令优先；项目配置或工作目录变化后需重新确认，启用状态不跨宿主重启保留。
 
-- Prompt / 转发型：`$ARGUMENTS` 原位替换；没写时 Prompt 型以空行接在末尾，转发型以空格接在目标命令后。
-- Shell 型：`$ARGUMENTS` 为完整参数，`$1 $2 …` / `"$@"` 为按空白拆分的参数。参数只以变量传入，不会拼进脚本，`/log 5; rm -rf ~` 里的 `; rm -rf ~` 只是普通字符串。输出合计截断到 16KB。
+## 使用注意
 
-## 安全
+Shell 以 DSH 进程权限直接运行，不经逐次审批，请仅添加可信脚本。插件会过滤常见密钥环境变量并遮蔽输出中的敏感值，但不提供进程隔离。需要传入特定变量时，可配置 `passEnv`。
 
-Shell 命令以 dsh 进程权限运行，**没有审批确认**。能写配置文件或能登录 Web UI 的人就等于拥有这个权限，请只在可信环境使用。
-
-对标 Hermes，Shell 命令额外做两层防误泄露：
-
-- **环境变量过滤**：名字含 `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / `CREDENTIAL` / `AUTH` 等片段的变量（如 `DEEPSEEK_API_KEY`）不传给命令。确实需要的，在该命令的 `passEnv` 里列出，例如 `"passEnv":["GH_TOKEN"]`。
-- **输出遮蔽**：结果会写进会话记录，显示前先把 dsh 环境里的密钥值、常见 key 格式（`sk-…`、`ghp_…`、`AKIA…` 等）、`XXX_KEY=…` 赋值、`Authorization` 头、JWT、私钥块、URL 里的账号密码替换成 `***`。
-
-这两层只降低误泄露概率，**不是安全边界**：命令与 dsh 同一系统用户，仍能直接读取 `~/.dsh` 等文件。
+草稿仅在当前页面内保留，刷新页面会丢失。新的执行记录使用展示快照维持历史呈现；旧记录或快照缺失时使用宿主原始展示。
 
 ## 开发
 
 ```sh
-pnpm install && pnpm build && pnpm test
+pnpm install
+pnpm build
+pnpm test
 ```
 
-发版流程见 [RELEASING.md](./RELEASING.md)。
+字段说明、HTTP 接口、浏览器测试及截图生成方法见 [配置与开发参考](<docs/CONFIGURATION.md>)。发布流程见 [RELEASING](<RELEASING.md>)。
 
-## License
+## 许可证
 
-MIT
+[MIT](<LICENSE>)

@@ -1,314 +1,238 @@
-/** 设置页「自定义命令」分区：命令卡片列表 + 单卡行内编辑；每次保存/删除都整表写回服务端。 */
-import { useEffect, useId, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react'
+/** Settings editor; draft identity stays attached to a command name across list refreshes. */
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react'
 import type { LocaleKey } from './locales.ts'
+import { ProjectSection, type UseSessions } from './project.tsx'
+import { aliasList, blank, duplicateDraft, isDirty, preview, replaceDraft, toDraft, toWire, type ApiError, type CommandStatus, type Draft, type Editing } from './model.ts'
 
 type T = (key: LocaleKey, params?: Record<string, unknown>) => string
-
-interface Draft {
-  name: string
-  aliases: string
-  description: string
-  type: 'prompt' | 'exec' | 'alias'
-  prompt: string
-  target: string
-  command: string
-  cwd: string
-  timeoutMs: string
-  passEnv: string
-}
-
-interface ApiError { index?: number; field?: string; code: string; message: string }
-
-const blank = (): Draft => ({ name: '', aliases: '', description: '', type: 'prompt', prompt: '', target: '', command: '', cwd: '', timeoutMs: '', passEnv: '' })
-
-const toDraft = (c: Record<string, unknown>): Draft => ({
-  name: String(c.name ?? ''),
-  aliases: Array.isArray(c.aliases) ? c.aliases.join(', ') : '',
-  description: String(c.description ?? ''),
-  type: c.type === 'exec' || c.type === 'alias' ? c.type : 'prompt',
-  prompt: String(c.prompt ?? ''),
-  target: String(c.target ?? ''),
-  command: String(c.command ?? ''),
-  cwd: c.cwd === undefined || c.cwd === 'workspace' ? '' : String(c.cwd),
-  timeoutMs: c.timeoutMs === undefined || c.timeoutMs === 30000 ? '' : String(c.timeoutMs),
-  passEnv: Array.isArray(c.passEnv) ? c.passEnv.join(', ') : '',
-})
-
-/** 空字符串省略，交给服务端补默认值；timeoutMs 非数字原样发出，由服务端报 range。 */
-function toWire(d: Draft): Record<string, unknown> {
-  const out: Record<string, unknown> = {
-    name: d.name.trim(),
-    aliases: d.aliases.split(',').map(s => s.trim()).filter(s => s !== ''),
-    description: d.description,
-    type: d.type,
-  }
-  if (d.type === 'prompt') out.prompt = d.prompt
-  else if (d.type === 'alias') out.target = d.target.trim()
-  else {
-    out.command = d.command
-    if (d.cwd.trim() !== '') out.cwd = d.cwd.trim()
-    if (d.timeoutMs.trim() !== '') out.timeoutMs = Number(d.timeoutMs)
-    const passEnv = d.passEnv.split(',').map(s => s.trim()).filter(s => s !== '')
-    if (passEnv.length > 0) out.passEnv = passEnv
-  }
-  return out
-}
-
-const aliasList = (d: Draft): string[] => d.aliases.split(',').map(s => s.trim()).filter(s => s !== '')
-
-type SaveResult = { ok: true } | { ok: false; errors: ApiError[]; text?: string }
-
-async function saveAll(commands: Draft[], t: T): Promise<SaveResult> {
-  try {
-    const res = await fetch('/api/dsh-slash-command/save', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ commands: commands.map(toWire) }),
-    })
-    const body = await res.json() as { ok: boolean; errors?: ApiError[] }
-    if (res.ok && body.ok) return { ok: true }
-    if (res.status === 400) return { ok: false, errors: body.errors ?? [] }
-    return { ok: false, errors: [], text: t('saveFailed', { detail: `HTTP ${res.status}` }) }
-  } catch (e) {
-    return { ok: false, errors: [], text: t('saveFailed', { detail: e instanceof Error ? e.message : String(e) }) }
-  }
-}
-
-const TYPES = ['prompt', 'exec', 'alias'] as const
-
-/** 保存成功后广播，会话里的命令呈现据此刷新名单。 */
 export const CHANGED_EVENT = 'dsh-slash-command:changed'
+const TYPES = ['prompt', 'exec', 'alias'] as const
+// Memory-only recovery preserves drafts when settings close, without persisting scripts or secrets to browser storage.
+let retained: { editing: Editing; revision: string } | undefined
+interface Payload {
+  ok: boolean
+  commands?: Record<string, unknown>[]
+  revision: string
+  commandStatuses?: CommandStatus[]
+  activationErrors?: ApiError[]
+  activationError?: string
+  errors?: ApiError[]
+}
 
-/** 打开中的编辑卡：`index` 为 undefined 表示新增。 */
-interface Editing { index: number | undefined; draft: Draft }
-
-export function SlashCommandSection({ t }: { t: T }): ReactElement {
+export function SlashCommandSection({ t, useSessions }: { t: T; useSessions?: UseSessions }): ReactElement {
   const [commands, setCommands] = useState<Draft[] | null>(null)
-  const [loadError, setLoadError] = useState<string | undefined>()
-  const [editing, setEditing] = useState<Editing | undefined>()
-  const [deleting, setDeleting] = useState<number | undefined>()
+  const [revision, setRevision] = useState('')
+  const [statuses, setStatuses] = useState<CommandStatus[]>([])
+  const [editing, setEditing] = useState<Editing | undefined>(retained?.editing)
+  const [deleting, setDeleting] = useState<string>()
   const [busy, setBusy] = useState(false)
+  const [conflict, setConflict] = useState(false)
+  const [reloadNeeded, setReloadNeeded] = useState(false)
   const [errors, setErrors] = useState<ApiError[]>([])
-  const [failure, setFailure] = useState<string | undefined>()
+  const [activationErrors, setActivationErrors] = useState<ApiError[]>([])
+  const [failure, setFailure] = useState<string>()
+  const [loadError, setLoadError] = useState<string>()
+  const [activationError, setActivationError] = useState<string>()
   const [announce, setAnnounce] = useState('')
+  const [pendingSwitch, setPendingSwitch] = useState<{ next?: Editing; deleteName?: string }>()
+  const recoveryRevision = useRef(retained?.revision)
+  const mounted = useRef(true)
+  const pending = useRef(false)
+  const current = useRef({ editing, revision })
+  current.current = { editing, revision }
+  const panel = useRef<HTMLDivElement>(null)
 
-  const load = (): void => {
-    setLoadError(undefined)
-    fetch('/api/dsh-slash-command/read', { headers: { accept: 'application/json' }, cache: 'no-store' })
-      .then(async (res) => {
-        const body = await res.json() as { ok: boolean; commands?: Record<string, unknown>[]; errors?: ApiError[] }
-        if (!res.ok || !body.ok) throw new Error(body.errors?.[0]?.message ?? `HTTP ${res.status}`)
-        setCommands((body.commands ?? []).map(toDraft))
-      })
-      .catch((e: unknown) => { setLoadError(t('loadFailed', { detail: e instanceof Error ? e.message : String(e) })) })
-  }
-  useEffect(load, [])
-
-  const reset = (): void => { setErrors([]); setFailure(undefined); setAnnounce('') }
-  const openEditor = (next: Editing | undefined): void => { reset(); setDeleting(undefined); setEditing(next) }
-
-  const commit = async (next: Draft[], target: number): Promise<boolean> => {
-    setBusy(true)
-    reset()
-    const result = await saveAll(next, t)
-    setBusy(false)
-    if (result.ok) {
-      setCommands(next)
-      window.dispatchEvent(new Event(CHANGED_EVENT))
-      setAnnounce(t('saved'))
-      return true
+  useEffect(() => {
+    if (editing && isDirty(editing)) retained = { editing, revision: revision || recoveryRevision.current || '' }
+    else retained = undefined
+  }, [editing, revision])
+  useEffect(() => {
+    const prevent = (event: BeforeUnloadEvent): void => {
+      if (current.current.editing && isDirty(current.current.editing)) { event.preventDefault(); event.returnValue = '' }
     }
-    // 只有当前卡片的字段错误能就地显示；其余（理论上不会出现）并入卡片顶部的失败行。
-    setErrors(result.errors.filter(e => e.index === target && e.field !== undefined))
-    const stray = result.errors.filter(e => e.index !== target || e.field === undefined)
-    setFailure(result.text ?? (stray.length > 0 ? t('saveFailed', { detail: stray.map(e => e.message).join('; ') }) : undefined))
-    return false
+    window.addEventListener('beforeunload', prevent)
+    return () => window.removeEventListener('beforeunload', prevent)
+  }, [])
+  const accept = (data: Payload): void => {
+    setCommands((data.commands ?? []).map(toDraft))
+    setRevision(data.revision)
+    setStatuses(data.commandStatuses ?? [])
+    setActivationErrors(data.activationErrors ?? [])
+    setActivationError(data.activationError)
   }
+  const load = async (explicit = false): Promise<void> => {
+    if (pending.current) return
+    pending.current = true
+    setBusy(true)
+    setLoadError(undefined)
+    setDeleting(undefined)
+    try {
+      const response = await fetch('/api/dsh-slash-command/read', { cache: 'no-store' })
+      const body = await response.json() as Payload
+      if (!response.ok || !body.ok) throw new Error(body.errors?.[0]?.message ?? `HTTP ${response.status}`)
+      if (!mounted.current) return
+      accept(body)
+      const recovered = !explicit && recoveryRevision.current !== undefined && recoveryRevision.current !== body.revision
+      recoveryRevision.current = body.revision
+      setConflict(Boolean(recovered))
+      setReloadNeeded(Boolean(recovered))
+      if (current.current.editing) setAnnounce(t('draftKept'))
+      setFailure(undefined)
+      setErrors([])
+    } catch (e) {
+      if (mounted.current) setLoadError(t('loadFailed', { detail: String(e) }))
+    } finally {
+      pending.current = false
+      if (mounted.current) setBusy(false)
+    }
+  }
+  useEffect(() => {
+    mounted.current = true
+    void load()
+    return () => { mounted.current = false }
+  }, [])
 
+  const openEditor = (next?: Editing, deleteName?: string): void => {
+    if (busy) return
+    if (editing && isDirty(editing)) { setPendingSwitch({ next, deleteName }); return }
+    switchEditor(next, deleteName)
+  }
+  const switchEditor = (next?: Editing, deleteName?: string): void => {
+    setEditing(next); setDeleting(deleteName); setErrors([]); setFailure(undefined); setAnnounce(''); setPendingSwitch(undefined)
+  }
+  const commit = async (next: Draft[], target: number): Promise<boolean> => {
+    if (pending.current || conflict) return false
+    pending.current = true
+    setBusy(true); setErrors([]); setFailure(undefined); setAnnounce('')
+    try {
+      const response = await fetch('/api/dsh-slash-command/save', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ commands: next.map(toWire), revision }),
+      })
+      const body = await response.json() as Payload
+      if (!mounted.current) return false
+      if (response.status === 409 || response.status === 428) { setConflict(true); setReloadNeeded(true); return false }
+      if (!response.ok || !body.ok) {
+        setErrors((body.errors ?? []).filter(e => e.index === target && e.field))
+        const rest = (body.errors ?? []).filter(e => e.index !== target || !e.field)
+        if (rest.length || !body.errors?.length) setFailure(t('saveFailed', { detail: rest.map(e => e.message).join('; ') || `HTTP ${response.status}` }))
+        return false
+      }
+      accept(body)
+      setAnnounce(t('savedStatus', { active: (body.commandStatuses ?? []).reduce((sum, c) => sum + c.activeNames.length, 0), conflicts: (body.commandStatuses ?? []).reduce((sum, c) => sum + c.conflicts.length, 0) }))
+      window.dispatchEvent(new Event(CHANGED_EVENT))
+      return true
+    } catch (e) { if (mounted.current) setFailure(t('saveFailed', { detail: String(e) })); return false }
+    finally { pending.current = false; if (mounted.current) setBusy(false) }
+  }
   const saveEditing = async (): Promise<void> => {
-    if (commands === null || editing === undefined) return
-    const index = editing.index ?? commands.length
-    const next = editing.index === undefined
-      ? [...commands, editing.draft]
-      : commands.map((c, i) => (i === editing.index ? editing.draft : c))
-    if (await commit(next, index)) setEditing(undefined)
+    if (!commands || !editing || busy || conflict) return
+    const next = replaceDraft(commands, editing)
+    if (!next) { setFailure(t('originalMissing')); return }
+    if (await commit(next.commands, next.index)) { setEditing(undefined); retained = undefined }
   }
-
-  const confirmDelete = async (index: number): Promise<void> => {
-    if (commands === null) return
-    if (await commit(commands.filter((_, i) => i !== index), -1)) setDeleting(undefined)
+  const confirmDelete = async (name: string): Promise<void> => {
+    if (!commands || busy || conflict) return
+    if (await commit(commands.filter(c => c.name !== name), -1)) setDeleting(undefined)
   }
+  const missing = editing?.originalName !== undefined && commands !== null && !commands.some(c => c.name === editing.originalName)
+  const editor = editing && <Editor key={editing.originalName ?? 'new'} t={t} draft={editing.draft} errors={errors} busy={busy} blocked={conflict || missing}
+    onChange={p => { setEditing({ ...editing, draft: { ...editing.draft, ...p } }); setErrors(es => es.filter(e => !(e.field! in p))) }}
+    onCancel={() => openEditor()} onSave={() => { void saveEditing() }} />
 
-  const editor = (key: string): ReactNode => editing && (
-    <Editor
-      key={key}
-      t={t}
-      draft={editing.draft}
-      errors={errors}
-      failure={failure}
-      busy={busy}
-      onChange={p => { setEditing({ ...editing, draft: { ...editing.draft, ...p } }); setErrors(es => es.filter(e => !(e.field! in p))) }}
-      onCancel={() => openEditor(undefined)}
-      onSave={() => { void saveEditing() }}
-    />
-  )
-
-  return (
-    <div className="dsc-section">
-      <h2 className="dsc-title">{t('title')}</h2>
-      <span className="dsc-sr" role="status">{announce}</span>
-      {loadError !== undefined && (
-        <div className="dsc-notice" role="alert">
-          <span>{loadError}</span>
-          <button type="button" className="dsc-btn dsc-secondary dsc-compact" onClick={load}>{t('retry')}</button>
-        </div>
-      )}
-      {commands !== null && (
-        <div className="dsc-body">
-          {commands.length > 0 && (
-            <ul className="dsc-rows">
-              {commands.map((c, i) => {
-                const open = editing?.index === i
-                return (
-                  <li key={i} className="dsc-card">
-                    <div className="dsc-head">
-                      <span className="dsc-identity">
-                        <code className="dsc-name">/{c.name}</code>
-                        {aliasList(c).map(a => <code key={a} className="dsc-tag">/{a}</code>)}
-                        {c.type === 'exec' && <span className="dsc-tag">{t('type.exec')}</span>}
-                        {c.type === 'alias' && <code className="dsc-tag">→ {c.target.startsWith('/') ? c.target : `/${c.target}`}</code>}
-                      </span>
-                      {!open && deleting !== i && (
-                        <span className="dsc-actions">
-                          <button type="button" className="dsc-btn dsc-secondary dsc-compact" aria-label={t('editOf', { name: c.name })}
-                            disabled={busy} onClick={() => openEditor({ index: i, draft: c })}>{t('edit')}</button>
-                          <button type="button" className="dsc-btn dsc-danger dsc-compact" aria-label={t('deleteOf', { name: c.name })}
-                            disabled={busy} onClick={() => { openEditor(undefined); setDeleting(i) }}>{t('delete')}</button>
-                        </span>
-                      )}
-                    </div>
-                    {!open && <p className="dsc-desc">{c.description}</p>}
-                    {deleting === i && (
-                      <div className="dsc-confirm" role="alertdialog" aria-label={t('deleteOf', { name: c.name })}>
-                        <span>{t('deleteConfirm', { name: c.name })}</span>
-                        {failure !== undefined && <span className="dsc-error" role="alert">{failure}</span>}
-                        <span className="dsc-actions">
-                          <button type="button" className="dsc-btn dsc-secondary dsc-compact" disabled={busy} autoFocus
-                            onClick={() => { setDeleting(undefined); reset() }}>{t('cancel')}</button>
-                          <button type="button" className="dsc-btn dsc-danger-fill dsc-compact" disabled={busy}
-                            onClick={() => { void confirmDelete(i) }}>{busy ? t('saving') : t('delete')}</button>
-                        </span>
-                      </div>
-                    )}
-                    {open && editor(`edit-${i}`)}
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-          {editing?.index === undefined && editing !== undefined
-            ? editor('add')
-            : (
-              <button type="button" className="dsc-btn dsc-add" disabled={busy} onClick={() => openEditor({ index: undefined, draft: blank() })}>
-                <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" /></svg>
-                {t('add')}
-              </button>
-            )}
-        </div>
-      )}
-    </div>
-  )
+  return <div className="dsc-section" ref={panel} onKeyDown={event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && editing) { event.preventDefault(); void saveEditing() }
+    if (event.key === 'Escape' && editing) { event.preventDefault(); event.stopPropagation(); openEditor() }
+  }}>
+    <h2 className="dsc-title">{t('title')}</h2>
+    <p className="dsc-desc">{t('globalSource')}</p>
+    {announce && <p className="dsc-feedback" role="status">{announce}</p>}
+    {busy && commands === null && <p role="status">{t('loading')}</p>}
+    {activationError && <div className="dsc-notice" role="alert">
+      <p>{t('activationFailed', { detail: activationError })}</p>
+      {activationErrors.length > 0 && <ul>{activationErrors.map((e, i) => <li key={i}>{e.index === undefined ? '' : `#${e.index + 1} `}{e.field}: {e.message}</li>)}</ul>}
+    </div>}
+    {conflict && <div className="dsc-notice" role="alert"><span>{t('conflict')}</span><button type="button" className="dsc-btn dsc-secondary" disabled={busy} onClick={() => { void load(true) }}>{t('reloadLatest')}</button></div>}
+    {loadError && <div className="dsc-notice" role="alert"><span>{loadError}</span><button type="button" className="dsc-btn dsc-secondary" disabled={busy} onClick={() => { void load(!reloadNeeded) }}>{t('retry')}</button></div>}
+    {failure && <p className="dsc-error" role="alert">{failure}</p>}
+    {pendingSwitch && <div className="dsc-confirm" role="alertdialog" aria-label={t('unsavedTitle')}>
+      <span>{t('unsavedText')}</span><button type="button" className="dsc-btn dsc-secondary" autoFocus onClick={() => setPendingSwitch(undefined)}>{t('keepEditing')}</button>
+      <button type="button" className="dsc-btn dsc-danger" onClick={() => switchEditor(pendingSwitch.next, pendingSwitch.deleteName)}>{t('discard')}</button>
+    </div>}
+    {missing && <div className="dsc-notice" role="alert"><span>{t('originalMissing')}</span><button className="dsc-btn dsc-secondary" type="button" disabled={busy} onClick={() => setEditing(editing ? { draft: editing.draft } : undefined)}>{t('saveAsNew')}</button></div>}
+    {commands && <div className="dsc-body">
+      {commands.length === 0 && !editing && <p className="dsc-desc">{t('empty')}</p>}
+      <ul className="dsc-rows">{commands.map(c => {
+        const open = editing?.originalName === c.name
+        const status = statuses.find(s => s.name === c.name)
+        return <li key={c.name} className="dsc-card">
+          <div className="dsc-head"><span className="dsc-identity">
+            {[c.name, ...aliasList(c)].map(n => <code key={n} className={n === c.name ? 'dsc-name' : 'dsc-tag'} data-conflict={status?.conflicts.includes(n) || undefined}>/{n}</code>)}
+            <span className="dsc-tag">{t(`type.${c.type}`)}</span>
+            <span className="dsc-tag" data-status={status?.status ?? 'inactive'}>{t(`status.${status?.status ?? 'inactive'}`)}</span>
+          </span>
+          {!open && deleting !== c.name && <span className="dsc-actions">
+            <button type="button" className="dsc-btn dsc-secondary dsc-compact" disabled={busy} aria-label={t('editOf', { name: c.name })} onClick={() => openEditor({ originalName: c.name, original: c, draft: c })}>{t('edit')}</button>
+            <button type="button" className="dsc-btn dsc-secondary dsc-compact" disabled={busy} aria-label={t('duplicateOf', { name: c.name })} onClick={() => openEditor({ draft: duplicateDraft(c, commands) })}>{t('duplicate')}</button>
+            <button type="button" className="dsc-btn dsc-danger dsc-compact" disabled={busy} aria-label={t('deleteOf', { name: c.name })} onClick={() => openEditor(undefined, c.name)}>{t('delete')}</button>
+          </span>}</div>
+          {!open && <p className="dsc-desc">{c.description}</p>}
+          {status?.conflicts.length ? <p className="dsc-warn">{t('nameConflicts', { names: status.conflicts.map(n => '/' + n).join(', ') })}</p> : null}
+          {status && <p className="dsc-desc">{t('activeNames', { names: status.activeNames.map(n => '/' + n).join(', ') || t('none') })}</p>}
+          {deleting === c.name && <div className="dsc-confirm" role="alertdialog" aria-label={t('deleteOf', { name: c.name })}>
+            <span>{t('deleteConfirm', { name: c.name })}</span>
+            <button type="button" className="dsc-btn dsc-secondary" disabled={busy} autoFocus onClick={() => setDeleting(undefined)}>{t('cancel')}</button>
+            <button type="button" className="dsc-btn dsc-danger" disabled={busy || conflict} onClick={() => { void confirmDelete(c.name) }}>{t('delete')}</button>
+          </div>}
+          {open && editor}
+        </li>
+      })}</ul>
+      {(editing && (editing.originalName === undefined || missing)) && editor}
+      {!editing && <button type="button" className="dsc-btn dsc-add" disabled={busy} onClick={() => openEditor({ draft: blank() })}>{t('add')}</button>}
+      <p className="dsc-desc">{t('shortcuts')}</p>
+    </div>}
+    <ProjectSection t={t} useSessions={useSessions} />
+  </div>
 }
 
-interface EditorProps {
-  t: T
-  draft: Draft
-  errors: ApiError[]
-  failure: string | undefined
-  busy: boolean
-  onChange: (p: Partial<Draft>) => void
-  onCancel: () => void
-  onSave: () => void
-}
-
-function Editor({ t, draft, errors, failure, busy, onChange, onCancel, onSave }: EditorProps): ReactElement {
+interface EditorProps { t: T; draft: Draft; errors: ApiError[]; busy: boolean; blocked: boolean; onChange: (p: Partial<Draft>) => void; onCancel: () => void; onSave: () => void }
+function Editor({ t, draft, errors, busy, blocked, onChange, onCancel, onSave }: EditorProps): ReactElement {
   const base = useId()
-  const errorOf = (field: keyof Draft): ApiError | undefined => errors.find(e => e.field === field)
+  const [args, setArgs] = useState('')
+  const [advanced, setAdvanced] = useState(Boolean(draft.cwd || draft.timeoutMs || draft.passEnv))
+  useEffect(() => { if (errors.some(e => ['cwd', 'timeoutMs', 'passEnv'].includes(e.field ?? ''))) setAdvanced(true) }, [errors])
   const field = (key: keyof Draft, control: (props: { id: string; 'aria-invalid'?: true; 'aria-describedby'?: string }) => ReactNode, tip?: LocaleKey): ReactElement => {
     const id = `${base}-${key}`
-    const err = errorOf(key)
-    const label = t(`field.${key}` as LocaleKey)
-    return (
-      <div className="dsc-field">
-        <span className="dsc-label">
-          <label htmlFor={id}>{label}</label>
-          {tip && <Help label={t('help', { field: label })} text={t(tip)} />}
-        </span>
-        {control({ id, ...err ? { 'aria-invalid': true, 'aria-describedby': `${id}-err` } : {} })}
-        {err && <span id={`${id}-err`} className="dsc-error">{t(key === 'passEnv' && err.code === 'pattern' ? 'err.envName' : `err.${err.code}` as LocaleKey)}</span>}
-      </div>
-    )
+    const error = errors.find(e => e.field === key)
+    return <div className="dsc-field"><span className="dsc-label"><label htmlFor={id}>{t(`field.${key}` as LocaleKey)}</label>{tip && <Help label={t('help', { field: t(`field.${key}` as LocaleKey) })} text={t(tip)} />}</span>
+      {control({ id, ...(error ? { 'aria-invalid': true, 'aria-describedby': `${id}-err` } : {}) })}
+      {error && <span id={`${id}-err`} className="dsc-error" role="alert">{error.message}</span>}
+    </div>
   }
-  const text = (key: keyof Draft, extra: { placeholder?: string; inputMode?: 'numeric'; mono?: boolean } = {}) =>
-    (p: { id: string }): ReactNode => (
-      <input {...p} className={`dsc-input${extra.mono ? ' dsc-mono' : ''}`} value={draft[key]} placeholder={extra.placeholder}
-        inputMode={extra.inputMode} spellCheck={false} autoComplete="off" onChange={e => onChange({ [key]: e.target.value })} />
-    )
-  const area = (key: 'prompt' | 'command', rows: number) => (p: { id: string }): ReactNode => (
-    <textarea {...p} className={`dsc-input dsc-area${key === 'command' ? ' dsc-mono' : ''}`} rows={rows} value={draft[key]}
-      spellCheck={false} onChange={e => onChange({ [key]: e.target.value })} />
-  )
-
-  return (
-    <form className="dsc-editor" onSubmit={(e) => { e.preventDefault(); onSave() }}>
+  const text = (key: keyof Draft, placeholder?: string) => (p: { id: string }) => <input {...p} className="dsc-input" value={draft[key]} placeholder={placeholder} spellCheck={false} autoComplete="off" onChange={e => onChange({ [key]: e.target.value })} />
+  const area = (key: 'prompt' | 'command', rows: number) => (p: { id: string }) => <textarea {...p} className="dsc-input dsc-area dsc-mono" rows={rows} value={draft[key]} spellCheck={false} onChange={e => onChange({ [key]: e.target.value })} />
+  return <form className="dsc-editor" aria-busy={busy} onSubmit={e => { e.preventDefault(); if (!busy && !blocked) onSave() }}>
+    <fieldset className="dsc-fieldset" disabled={busy}><legend className="dsc-sr">{t('editorLegend')}</legend>
       <div className="dsc-segmented" role="group" aria-label={t('field.type')} style={{ '--dsc-index': TYPES.indexOf(draft.type), '--dsc-count': TYPES.length } as CSSProperties}>
-        <span className="dsc-indicator" aria-hidden="true" />
-        {TYPES.map(v => (
-          <button key={v} type="button" aria-pressed={draft.type === v} className="dsc-segment" onClick={() => onChange({ type: v })}>
-            {t(`type.${v}`)}
-          </button>
-        ))}
+        <span className="dsc-indicator" aria-hidden="true" />{TYPES.map(type => <button key={type} type="button" aria-pressed={draft.type === type} className="dsc-segment" onClick={() => onChange({ type })}>{t(`type.${type}`)}</button>)}
       </div>
-      <div className="dsc-grid">
-        {field('name', p => (
-          <span className="dsc-affix">
-            <span aria-hidden="true">/</span>
-            <input {...p} className="dsc-bare dsc-mono" value={draft.name} spellCheck={false} autoComplete="off" autoFocus
-              onChange={e => onChange({ name: e.target.value })} />
-          </span>
-        ))}
-        {field('aliases', text('aliases', { placeholder: 'rv, r', mono: true }))}
-      </div>
+      <p className="dsc-desc">{t(`intro.${draft.type}`)}</p>
+      <div className="dsc-grid">{field('name', p => <span className="dsc-affix"><span aria-hidden="true">/</span><input {...p} className="dsc-bare dsc-mono" value={draft.name} autoFocus autoComplete="off" spellCheck={false} onChange={e => onChange({ name: e.target.value })} /></span>)}{field('aliases', text('aliases', 'rv, r'))}</div>
       {field('description', text('description'))}
       {draft.type === 'prompt' && field('prompt', area('prompt', 5), 'tip.prompt')}
-      {draft.type === 'alias' && field('target', text('target', { placeholder: '/compact', mono: true }), 'tip.target')}
-      {draft.type === 'exec' && (
-          <>
-            {field('command', area('command', 3), 'tip.command')}
-            <div className="dsc-grid">
-              {field('cwd', text('cwd', { placeholder: 'workspace', mono: true }), 'tip.cwd')}
-              {field('timeoutMs', text('timeoutMs', { placeholder: '30000', inputMode: 'numeric' }))}
-            </div>
-            {field('passEnv', text('passEnv', { placeholder: 'GH_TOKEN', mono: true }), 'tip.passEnv')}
-            <p className="dsc-warn">{t('execWarn')}</p>
-          </>
-      )}
-      {failure !== undefined && <p className="dsc-error" role="alert">{failure}</p>}
-      <div className="dsc-editor-actions">
-        <button type="button" className="dsc-btn dsc-secondary" disabled={busy} onClick={onCancel}>{t('cancel')}</button>
-        <button type="submit" className="dsc-btn dsc-primary" disabled={busy || draft.name.trim() === ''}>{busy ? t('saving') : t('save')}</button>
-      </div>
-    </form>
-  )
+      {draft.type === 'alias' && field('target', text('target', '/compact'), 'tip.target')}
+      {draft.type === 'exec' && <>
+        {field('command', area('command', 4), 'tip.command')}
+        <details open={advanced} onToggle={e => setAdvanced(e.currentTarget.open)} className="dsc-details"><summary>{t('advanced')}</summary><div className="dsc-detail-body">
+          <div className="dsc-grid">{field('cwd', text('cwd', 'workspace'), 'tip.cwd')}{field('timeoutMs', text('timeoutMs', '30000'))}</div>
+          {field('passEnv', text('passEnv', 'GH_TOKEN'), 'tip.passEnv')}
+        </div></details><p className="dsc-warn">{t('execWarn')}</p>
+      </>}
+      <details className="dsc-details"><summary>{t('preview')}</summary><div className="dsc-detail-body"><label className="dsc-label" htmlFor={`${base}-args`}>{t('previewArgs')}</label><input id={`${base}-args`} className="dsc-input" value={args} onChange={e => setArgs(e.target.value)} /><p className="dsc-desc">{t('previewNote')}</p><pre className="dsc-preview">{preview(draft, args)}</pre></div></details>
+    </fieldset>
+    <div className="dsc-editor-actions"><button type="button" className="dsc-btn dsc-secondary" disabled={busy} onClick={onCancel}>{t('cancel')}</button><button type="submit" className="dsc-btn dsc-primary" disabled={busy || blocked || !draft.name.trim()}>{busy ? t('saving') : t('save')}</button></div>
+  </form>
 }
-
-/** 原生设置页同款「?」说明钮：悬停或键盘聚焦时显示气泡，读屏经 aria-describedby 读出。 */
 function Help({ label, text }: { label: string; text: string }): ReactElement {
   const id = useId()
-  return (
-    <span className="dsc-help">
-      <button type="button" className="dsc-help-btn" aria-label={label} aria-describedby={id}>?</button>
-      <span id={id} role="tooltip" className="dsc-tip">{text}</span>
-    </span>
-  )
+  return <span className="dsc-help"><button type="button" className="dsc-help-btn" aria-label={label} aria-describedby={id}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 2-2.5 2-2.5 4" /><circle cx="12" cy="16.5" r=".6" fill="currentColor" /></svg></button><span id={id} role="tooltip" className="dsc-tip">{text}</span></span>
 }

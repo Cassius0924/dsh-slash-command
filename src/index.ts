@@ -6,16 +6,18 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { execFile } from 'node:child_process'
 import { watch } from 'node:fs'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile, unlink, stat } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import {
-  composeAlias, composePrompt, execArgs, expandNames, formatExecResult, redactSecrets, scrubEnv, secretValues, validateConfig,
-  type ExecOutcome, type SlashCommand,
+  commandStatus, composeAlias, composePrompt, execArgs, execOutput, expandNames, formatExecResult, redactSecrets, scrubEnv, secretValues, validateConfig,
+  type CommandSource, type CommandStatus, type ExecOutcome, type FieldError, type SlashCommand,
 } from './core.ts'
+import { execFailureExit, isCommandConflict, snapshotOf, SnapshotStore, type CommandSnapshot } from './host.ts'
 
 export const name = 'dsh-slash-command'
-export const inject = ['commands', 'connection']
+export const inject = ['commands', 'connection', 'workingDirectory', 'agents']
 
 const READ_PATH = '/api/dsh-slash-command/read'
 const SAVE_PATH = '/api/dsh-slash-command/save'
@@ -27,8 +29,12 @@ const ALIAS_DEPTH = Symbol('dsh-slash-command.aliasDepth')
 
 // 宿主命令 / agent / connection 的最小结构面，避免依赖额外类型包。
 type Result = { kind: 'success'; text?: string; sourceEventSeq?: number } | { kind: 'error'; text: string }
-interface AgentFace { steer(message: unknown): void; ctx?: unknown }
-interface Invocation { agent: AgentFace; rawInput: string; signal: AbortSignal; [ALIAS_DEPTH]?: number }
+interface AgentFace {
+  steer(message: unknown): void
+  ctx?: Context
+  session?: { id: string }
+}
+interface Invocation { agent: AgentFace; commandId?: string; rawInput: string; signal: AbortSignal; [ALIAS_DEPTH]?: number; snapshot?: CommandSnapshot }
 interface CommandDef {
   name: string
   description: string
@@ -56,35 +62,43 @@ const configPath = (): string => join(process.env.DSH_HOME ?? join(homedir(), '.
 const json = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } })
 
+function validateMutationRequest(request: Request): Response | undefined {
+  if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers.get('content-type') ?? '')) {
+    return json(415, { ok: false, errors: [{ code: 'type', message: 'content-type must be application/json' }] })
+  }
+  const origin = request.headers.get('origin')
+  if (origin !== null && origin !== new URL(request.url).origin) return json(403, { ok: false, errors: [{ code: 'type', message: 'cross-origin request rejected' }] })
+  return undefined
+}
+
 function steerText(agent: AgentFace, text: string): void {
   agent.steer(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
 }
 
-/** 会话工作区；取不到回落 process.cwd()。 */
+/** 工作区解析失败时停止执行，避免在宿主目录运行。 */
 async function workspaceOf(ctx: Context, agent: AgentFace, signal: AbortSignal): Promise<string> {
-  try {
-    const wd = Reflect.get(ctx, 'workingDirectory') as WorkingDirectoryFace | undefined
-    if (wd !== undefined) return await wd.ensure(agent, signal)
-  } catch { /* 回落 */ }
-  return process.cwd()
+  const wd = Reflect.get(ctx, 'workingDirectory') as WorkingDirectoryFace | undefined
+  if (!wd) throw new Error('Session working directory service is unavailable')
+  return wd.ensure(agent, signal)
 }
 
 function runExec(cmd: SlashCommand, rawInput: string, cwd: string, signal: AbortSignal): Promise<ExecOutcome> {
   const { env, argv } = execArgs(rawInput)
   const command = cmd.command!
   const timeout = cmd.timeoutMs!
+  const start = performance.now()
   return new Promise((resolve) => {
+    const done = (outcome: ExecOutcome): void => resolve({ ...outcome, cwd, elapsedMs: Math.max(0, Math.round(performance.now() - start)) })
     // bash -c script name args…：argv 成为 $1…，脚本文本里不拼任何用户输入
     execFile('/bin/bash', ['-lc', command, 'dsh-slash-command', ...argv], {
       // 对标 Hermes：dsh 进程环境里有各家 API key，子进程默认拿不到
       cwd, timeout, maxBuffer: MAX_BUFFER, signal, env: { ...scrubEnv(process.env, cmd.passEnv), ...env },
     }, (err, stdout, stderr) => {
-      if (err === null) return resolve({ exit: '0', stdout, stderr })
+      if (err === null) return done({ exit: '0', stdout, stderr })
       const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string }
-      if (typeof e.code === 'number') return resolve({ exit: String(e.code), stdout, stderr })
-      // 超时/信号/spawn 失败：没有数字退出码
-      const exit = e.killed === true ? `timeout(${e.signal ?? 'killed'})` : String(e.code ?? e.signal ?? 'error')
-      resolve({ exit, stdout, stderr: stderr + (stderr === '' || stderr.endsWith('\n') ? '' : '\n') + e.message })
+      const exit = execFailureExit(e, signal.aborted)
+      if (typeof e.code === 'number' && !signal.aborted) return done({ exit, stdout, stderr })
+      done({ exit, stdout, captureTruncated: e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', stderr: stderr + (stderr === '' || stderr.endsWith('\n') ? '' : '\n') + e.message })
     })
   })
 }
@@ -110,12 +124,26 @@ function makeHandler(ctx: Context, commands: CommandsFace, cmd: SlashCommand): (
     }
   }
   return async (inv) => {
-    const cwd = cmd.cwd === undefined || cmd.cwd === 'workspace' ? await workspaceOf(ctx, inv.agent, inv.signal) : cmd.cwd
+    let cwd: string
+    try {
+      cwd = cmd.cwd === undefined || cmd.cwd === 'workspace' ? await workspaceOf(ctx, inv.agent, inv.signal) : cmd.cwd
+      if (!(await stat(cwd)).isDirectory()) throw new Error(`${cwd}: not a directory`)
+      inv.signal.throwIfAborted()
+    } catch (e) {
+      return { kind: 'error', text: `/${cmd.name}: working directory: ${redactSecrets(String(e), secretValues(process.env))}` }
+    }
     // 对标 Hermes quick_commands：只在本机执行并回显，不 steer、不触发模型回合。
     const outcome = await runExec(cmd, inv.rawInput, cwd, inv.signal)
     // 结果会写进会话记录，先遮蔽再显示
     const known = secretValues(process.env)
-    const text = formatExecResult({ ...outcome, stdout: redactSecrets(outcome.stdout, known), stderr: redactSecrets(outcome.stderr, known) })
+    const clean = { ...outcome, cwd: redactSecrets(cwd, known), stdout: redactSecrets(outcome.stdout, known), stderr: redactSecrets(outcome.stderr, known) }
+    const output = execOutput(clean)
+    if (inv.snapshot) inv.snapshot.exec = {
+      cwd: clean.cwd, elapsedMs: outcome.elapsedMs!, exit: outcome.exit,
+      truncated: output.truncated || outcome.captureTruncated === true, captureTruncated: outcome.captureTruncated === true,
+      outputBytes: output.outputBytes, omittedBytes: output.omittedBytes,
+    }
+    const text = formatExecResult(clean)
     if (outcome.exit !== '0') return { kind: 'error', text }
     return text === '' ? { kind: 'success' } : { kind: 'success', text }
   }
@@ -125,52 +153,255 @@ export function apply(ctx: Context): void {
   const commands = Reflect.get(ctx, 'commands') as CommandsFace
   const connection = Reflect.get(ctx, 'connection') as ConnectionFace
   const file = configPath()
+  const snapshots = new SnapshotStore(join(dirname(file), 'slash-command-snapshots'))
+  const historyHandler = (cmd: SlashCommand, entryName: string, source: CommandSource): CommandDef['handler'] => {
+    const handler = makeHandler(ctx, commands, cmd)
+    return async inv => {
+      inv.signal.throwIfAborted()
+      // Nested aliases share the outer lifecycle id and retain its original identity.
+      if (inv.snapshot || !inv.commandId || !inv.agent.session?.id) return handler(inv)
+      const snapshot = snapshotOf(cmd, entryName, source, inv.agent.session.id, inv.commandId, secretValues(process.env))
+      const persist = async (): Promise<void> => {
+        try { await snapshots.save(snapshot) } catch (e) { ctx.logger.warn(`dsh-slash-command: snapshot failed: ${String(e)}`) }
+      }
+      await persist()
+      try {
+        inv.signal.throwIfAborted()
+        const result = await handler({ ...inv, snapshot })
+        snapshot.outcome = result.kind
+        return result
+      } catch (e) {
+        snapshot.outcome = 'error'
+        throw e
+      } finally {
+        snapshot.completedAt = Date.now()
+        await persist()
+      }
+    }
+  }
   let disposers: (() => void)[] = []
-  /** 上一份已生效的原始文本；相同则不重复重注册。 */
   let applied: string | undefined
-
+  let active: SlashCommand[] = []
+  let conflicts: string[] = []
+  let activeCommands: SlashCommand[] = []
+  let commandStatuses: CommandStatus[] = []
+  let stopped = false
+  let activationError: string | undefined
+  let activationErrors: FieldError[] = []
+  let queue: Promise<unknown> = Promise.resolve()
+  const serial = <T,>(fn: () => Promise<T>): Promise<T> => {
+    const next = queue.then(fn)
+    queue = next.catch(() => {})
+    return next
+  }
+  const revision = (text: string): string => createHash('sha256').update(text).digest('hex')
+  const readText = async (): Promise<string> => {
+    try { return await readFile(file, 'utf8') } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return '{"commands":[]}'
+      throw e
+    }
+  }
   const unregisterAll = (): void => {
     for (const d of disposers) d()
     disposers = []
   }
-
-  /** 全量反注册再重注册。解析失败时保留上一份。 */
-  async function reload(): Promise<void> {
-    let text: string
-    try {
-      text = await readFile(file, 'utf8')
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
-        ctx.logger.warn(`dsh-slash-command: cannot read ${file}: ${String(e)}`)
-        return
-      }
-      text = '{"commands":[]}'
-    }
-    if (text === applied) return
-    let raw: unknown
-    try {
-      raw = JSON.parse(text)
-    } catch (e) {
-      ctx.logger.warn(`dsh-slash-command: ${file} is not valid JSON, keeping previous config: ${String(e)}`)
-      return
-    }
-    const { commands: valid, errors } = validateConfig(raw)
-    for (const err of errors) {
-      ctx.logger.warn(`dsh-slash-command: skipped commands[${err.index ?? '?'}]${err.field ? `.${err.field}` : ''}: ${err.message}`)
-    }
-    unregisterAll()
-    applied = text
-    for (const cmd of valid) {
-      const handler = makeHandler(ctx, commands, cmd)
+  const registerAll = (next: SlashCommand[]): void => {
+    const skipped: string[] = []
+    const registered: SlashCommand[] = []
+    const statuses: CommandStatus[] = []
+    for (const cmd of next) {
+      const names: string[] = []
       for (const n of expandNames(cmd)) {
         try {
-          disposers.push(commands.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler }))
+          disposers.push(commands.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler: historyHandler(cmd, n, 'global') }))
+          names.push(n)
         } catch (e) {
-          ctx.logger.warn(`dsh-slash-command: cannot register /${n}: ${e instanceof Error ? e.message : String(e)}`)
+          // The host has no public global-name lookup; its registration check is atomic.
+          if (isCommandConflict(e, n)) {
+            skipped.push(n)
+            continue
+          }
+          throw e
         }
       }
+      if (names.length) registered.push({ ...cmd, name: names[0]!, aliases: names.slice(1) })
+      statuses.push(commandStatus(cmd, names, skipped))
+    }
+    commandStatuses = statuses.map((s, index) => ({ ...s, index }))
+    conflicts = skipped
+    activeCommands = registered
+    if (skipped.length) ctx.logger.warn(`dsh-slash-command: skipped occupied names: ${skipped.map(n => '/' + n).join(', ')}`)
+  }
+  const activate = (next: SlashCommand[]): void => {
+    if (stopped) throw new Error('Plugin is disposed')
+    unregisterAll()
+    try { registerAll(next) } catch (e) {
+      unregisterAll()
+      registerAll(active)
+      throw e
     }
   }
+  async function reload(): Promise<void> {
+    return serial(async () => {
+      if (stopped) return
+      try {
+        const text = await readText()
+        if (stopped) return
+        if (text === applied) { activationError = undefined; activationErrors = []; return }
+        activationErrors = []
+        const { commands: valid, errors } = validateConfig(JSON.parse(text))
+        activationErrors = errors
+        if (errors.length) throw new Error(errors.map(e => e.message).join('; '))
+        activate(valid)
+        active = valid
+        applied = text
+        activationError = undefined
+        for (const agent of projects.keys()) await disableProject(agent)
+      } catch (e) {
+        activationError = String(e)
+        if (!activationErrors.length) activationErrors = [{ code: 'type', message: String(e) }]
+        ctx.logger.warn(`dsh-slash-command: keeping previous config: ${String(e)}`)
+      }
+    })
+  }
+
+  interface ProjectState {
+    cwd: string
+    revision: string
+    commands: SlashCommand[]
+    commandStatuses: CommandStatus[]
+    dispose: () => Promise<unknown>
+  }
+  const projects = new Map<AgentFace, ProjectState>()
+  let projectRegistryDepth = 0
+  const agents = Reflect.get(ctx, 'agents') as { get(id: string): AgentFace | undefined }
+  const projectAgent = (id: unknown): AgentFace => {
+    if (typeof id !== 'string' || id.length === 0) throw new Error('sessionId is required')
+    const agent = agents?.get(id)
+    if (!agent?.ctx) throw new Error('Live session with scoped commands is required')
+    return agent
+  }
+  const projectConfig = async (agent: AgentFace, signal: AbortSignal): Promise<{ cwd: string; path: string; revision: string; commands: SlashCommand[]; errors: FieldError[]; exists: boolean }> => {
+    const cwd = await workspaceOf(ctx, agent, signal)
+    const path = join(cwd, '.dsh', 'slash-commands.json')
+    let text: string
+    try {
+      if ((await stat(path)).size > MAX_BODY) throw new Error('workspace config is too large')
+      text = await readFile(path, 'utf8')
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { cwd, path, revision: revision(''), commands: [], errors: [], exists: false }
+      throw e
+    }
+    try { return { cwd, path, revision: revision(text), ...validateConfig(JSON.parse(text)), exists: true } } catch (e) {
+      return { cwd, path, revision: revision(text), commands: [], errors: [{ code: 'type', message: String(e) }], exists: true }
+    }
+  }
+  const disableProject = async (agent: AgentFace): Promise<void> => {
+    const state = projects.get(agent)
+    projects.delete(agent)
+    projectRegistryDepth++
+    try { await state?.dispose() } catch (e) { ctx.logger.warn(`dsh-slash-command: workspace cleanup failed: ${String(e)}`) }
+    finally { projectRegistryDepth-- }
+  }
+  // Registry changes may introduce a new global owner after explicit project activation.
+  // Invalidate the opt-in scope instead of letting a stale scoped definition shadow it.
+  const on = Reflect.get(ctx, 'on') as ((event: string, listener: () => void) => unknown) | undefined
+  if (typeof on === 'function') on.call(ctx, 'commands/change', () => {
+    if (!projects.size || projectRegistryDepth > 0) return
+    void serial(async () => { for (const agent of projects.keys()) await disableProject(agent) })
+  })
+  const projectView = async (agent: AgentFace, signal: AbortSignal): Promise<Record<string, unknown>> => {
+    const config = await projectConfig(agent, signal)
+    const state = projects.get(agent)
+    const stale = !!state && (state.cwd !== config.cwd || state.revision !== config.revision)
+    if (stale) await disableProject(agent)
+    const enabled = !!state && !stale
+    return { ...config, enabled, needsReload: stale, precedence: 'host/global > workspace',
+      commandStatuses: enabled ? state.commandStatuses : config.commands.map(c => commandStatus(c, [], [], 'workspace')) }
+  }
+
+  connection.fetch.register({
+    path: '/api/dsh-slash-command/snapshot', methods: ['GET'], requestBody: 'buffered',
+    fetch: async request => {
+      const params = new URL(request.url).searchParams
+      const commandId = params.get('commandId')
+      if (!commandId) return json(400, { ok: false, error: 'commandId is required' })
+      try {
+        const snapshot = await snapshots.read(params.get('sessionId') ?? undefined, commandId)
+        return snapshot ? json(200, { ok: true, snapshot }) : json(404, { ok: false })
+      } catch (e) { return json(String(e).includes('ambiguous commandId') ? 409 : 500, { ok: false, error: String(e) }) }
+    },
+  })
+  connection.fetch.register({
+    path: '/api/dsh-slash-command/project', methods: ['GET'], requestBody: 'buffered',
+    fetch: async request => serial(async () => {
+      try {
+        const agent = projectAgent(new URL(request.url).searchParams.get('sessionId'))
+        return json(200, { ok: true, ...await projectView(agent, request.signal) })
+      } catch (e) { return json(400, { ok: false, errors: [{ code: 'type', message: String(e) }] }) }
+    }),
+  })
+  for (const action of ['enable', 'disable'] as const) connection.fetch.register({
+    path: `/api/dsh-slash-command/project/${action}`, methods: ['POST'], requestBody: 'buffered',
+    fetch: async request => {
+      const rejected = validateMutationRequest(request)
+      if (rejected) return rejected
+      const body = await request.text()
+      if (body.length > MAX_BODY) return json(413, { ok: false })
+      let raw: { sessionId?: unknown; revision?: unknown }
+      try { raw = JSON.parse(body) } catch { return json(400, { ok: false, error: 'body is not valid JSON' }) }
+      return serial(async () => {
+        try {
+          if (stopped) throw new Error('Plugin is disposed')
+          const agent = projectAgent(raw?.sessionId)
+          if (action === 'disable') {
+            await disableProject(agent)
+            return json(200, { ok: true, ...await projectView(agent, request.signal) })
+          }
+          const config = await projectConfig(agent, request.signal)
+          if (typeof raw.revision !== 'string') return json(428, { ok: false, error: 'Read workspace configuration before enabling' })
+          if (raw.revision !== config.revision) return json(409, { ok: false, error: 'Workspace configuration changed; read before enabling' })
+          if (config.errors.length) return json(400, { ok: false, errors: config.errors })
+          if (!config.exists) return json(404, { ok: false, error: 'Workspace configuration does not exist' })
+          await disableProject(agent)
+          const statuses: CommandStatus[] = []
+          const scope = agent.ctx!.plugin({ inject: ['commands'], apply: (inner: Context) => {
+            const registry = Reflect.get(inner, 'commands') as CommandsFace
+            projectRegistryDepth++
+            try {
+              for (const cmd of config.commands) {
+                const activeNames: string[] = []
+                const occupied: string[] = []
+                for (const n of expandNames(cmd)) {
+                  if (commands.find(agent, n)) { occupied.push(n); continue }
+                  const handler = historyHandler(cmd, n, 'workspace')
+                  try {
+                    registry.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler: async inv => {
+                      const current = await projectConfig(inv.agent, inv.signal)
+                      if (current.cwd !== config.cwd || current.revision !== config.revision || projects.get(agent)?.revision !== config.revision) {
+                        return { kind: 'error', text: `/${n}: workspace configuration changed; enable it again before execution` }
+                      }
+                      if (active.some(c => expandNames(c).includes(n))) return { kind: 'error', text: `/${n}: global configuration now owns this name; enable workspace configuration again` }
+                      return handler(inv)
+                    } })
+                    activeNames.push(n)
+                  } catch (e) { if (isCommandConflict(e, n)) occupied.push(n); else throw e }
+                }
+                statuses.push(commandStatus(cmd, activeNames, occupied, 'workspace'))
+              }
+            } finally { projectRegistryDepth-- }
+          } })
+          try {
+            await scope
+            request.signal.throwIfAborted()
+            if (stopped) throw new Error('Plugin is disposed')
+          } catch (e) { await scope.dispose(); throw e }
+          projects.set(agent, { ...config, commandStatuses: statuses, dispose: () => scope.dispose() })
+          return json(200, { ok: true, ...await projectView(agent, request.signal) })
+        } catch (e) { return json(400, { ok: false, errors: [{ code: 'type', message: String(e) }] }) }
+      })
+    },
+  })
 
   // watch 目录而非文件：编辑器/原子 rename 会替换 inode。
   ctx.effect(() => {
@@ -181,14 +412,17 @@ export function apply(ctx: Context): void {
     }
     let watcher: ReturnType<typeof watch> | undefined
     void mkdir(dirname(file), { recursive: true }).then(() => {
+      if (stopped) return
       watcher = watch(dirname(file), (_event, filename) => { if (filename === basename(file)) trigger() })
       watcher.on('error', e => ctx.logger.warn(`dsh-slash-command: watcher error: ${String(e)}`))
     }).catch(e => ctx.logger.warn(`dsh-slash-command: cannot watch ${file}: ${String(e)}`))
     void reload()
     return () => {
+      stopped = true
       clearTimeout(timer)
       watcher?.close()
       unregisterAll()
+      for (const agent of projects.keys()) void disableProject(agent)
     }
   }, 'dsh-slash-command: config watcher')
 
@@ -196,16 +430,26 @@ export function apply(ctx: Context): void {
     path: READ_PATH,
     methods: ['GET'],
     requestBody: 'buffered',
-    fetch: async () => {
+    fetch: async () => serial(async () => {
       try {
-        const raw: unknown = JSON.parse(await readFile(file, 'utf8'))
-        const commands = (raw as { commands?: unknown }).commands
-        return json(200, { ok: true, commands: Array.isArray(commands) ? commands : [] })
+        const text = await readText()
+        const raw = JSON.parse(text)
+        const valid = validateConfig(raw)
+        const configured: unknown[] = Array.isArray(raw?.commands) ? raw.commands : []
+        const statuses = configured.map((item, index) => {
+          const entry = typeof item === 'object' && item !== null ? item as Record<string, unknown> : {}
+          const names = Array.isArray(entry.aliases) ? entry.aliases.filter((n): n is string => typeof n === 'string') : []
+          const fallback = commandStatus({ name: typeof entry.name === 'string' ? entry.name : '', aliases: names, type: 'prompt', description: '' }, [], [])
+          if (valid.errors.some(e => e.index === index)) return { ...fallback, index }
+          const cmd = valid.commands.find(c => c.name === entry.name)
+          const appliedCommand = cmd && active.find(c => c.name === cmd.name && JSON.stringify(c) === JSON.stringify(cmd))
+          return { ...(appliedCommand ? commandStatuses.find(s => s.name === cmd!.name)! : fallback), index }
+        })
+        return json(200, { ok: true, commands: Array.isArray(raw?.commands) ? raw.commands : [], revision: revision(text), activationError, activationErrors: valid.errors.length ? valid.errors : activationErrors, conflicts, activeCommands, commandStatuses: statuses })
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return json(200, { ok: true, commands: [] })
         return json(500, { ok: false, errors: [{ code: 'type', message: `cannot read config: ${String(e)}` }] })
       }
-    },
+    }),
   })
 
   connection.fetch.register({
@@ -213,27 +457,47 @@ export function apply(ctx: Context): void {
     methods: ['POST'],
     requestBody: 'buffered',
     fetch: async (request) => {
-      // 保存会写入可执行命令：拒绝跨站与非 JSON 请求（非简单 content-type 会强制 CORS 预检，宿主不会放行）。
-      if (!(request.headers.get('content-type') ?? '').toLowerCase().startsWith('application/json')) {
-        return json(415, { ok: false, errors: [{ code: 'type', message: 'content-type must be application/json' }] })
-      }
-      const origin = request.headers.get('origin')
-      if (origin !== null && origin !== new URL(request.url).origin) {
-        return json(403, { ok: false, errors: [{ code: 'type', message: 'cross-origin request rejected' }] })
-      }
+      // 非简单 content-type 强制浏览器预检，宿主不开放跨站保存。
+      const rejected = validateMutationRequest(request)
+      if (rejected) return rejected
       const body = await request.text()
       if (body.length > MAX_BODY) return json(413, { ok: false, errors: [{ code: 'range', message: 'body too large' }] })
       let raw: unknown
       try { raw = JSON.parse(body) } catch { return json(400, { ok: false, errors: [{ code: 'type', message: 'body is not valid JSON' }] }) }
       const { commands: valid, errors } = validateConfig(raw)
       if (errors.length > 0) return json(400, { ok: false, errors })
-      const text = `${JSON.stringify({ commands: valid }, null, 2)}\n`
-      await mkdir(dirname(file), { recursive: true })
-      const tmp = `${file}.${process.pid}.tmp`
-      await writeFile(tmp, text)
-      await rename(tmp, file)
-      await reload() // 立即生效，不等 watcher 的 debounce
-      return json(200, { ok: true, commands: valid })
+      const expected = (raw as { revision?: unknown }).revision
+      if (typeof expected !== 'string') return json(428, { ok: false, errors: [{ code: 'revision', message: 'Reload configuration before saving' }] })
+      return serial(async () => {
+        let tmp: string | undefined
+        let activated = false
+        try {
+          const previous = await readText()
+          if (revision(previous) !== expected) return json(409, { ok: false, errors: [{ code: 'conflict', message: 'Configuration changed; reload before saving' }] })
+          const text = `${JSON.stringify({ commands: valid }, null, 2)}\n`
+          await mkdir(dirname(file), { recursive: true })
+          tmp = `${file}.${randomUUID()}.tmp`
+          await writeFile(tmp, text, { flag: 'wx', mode: 0o600 })
+          activate(valid)
+          activated = true
+          await rename(tmp, file)
+          tmp = undefined
+          active = valid
+          applied = text
+          activationError = undefined
+          activationErrors = []
+          for (const agent of projects.keys()) await disableProject(agent)
+          return json(200, { ok: true, commands: valid, revision: revision(text), conflicts, activeCommands, commandStatuses, activationErrors })
+        } catch (e) {
+          if (activated && !stopped) {
+            unregisterAll()
+            try { registerAll(active) } catch (restore) { ctx.logger.warn(`dsh-slash-command: restore failed: ${String(restore)}`) }
+          }
+          return json(500, { ok: false, errors: [{ code: 'activation', message: String(e) }] })
+        } finally {
+          if (tmp) await unlink(tmp).catch(() => {})
+        }
+      })
     },
   })
 }
