@@ -239,7 +239,7 @@ export interface ExecOutcome {
   stderr: string
   cwd?: string
   elapsedMs?: number
-  /** execFile 的 maxBuffer 已中止捕获；可显示尾部仅指已捕获的数据。 */
+  /** 捕获达到上限时，尾部仅指已捕获的数据。 */
   captureTruncated?: boolean
 }
 
@@ -249,7 +249,7 @@ export const execOutput = (o: ExecOutcome): ClippedOutput => clipOutput(`${o.std
 export function formatExecResult(o: ExecOutcome): string {
   const output = execOutput(o)
   const parts = output.text === '' ? [] : [output.text]
-  if (o.captureTruncated) parts.push('[capture truncated: process output exceeded maxBuffer]')
+  if (o.captureTruncated) parts.push('[capture truncated: process output exceeded the capture limit]')
   if (o.cwd !== undefined) parts.push(`cwd=${o.cwd}`)
   if (o.elapsedMs !== undefined) parts.push(`elapsed=${Math.max(0, Math.round(o.elapsedMs))}ms`)
   if (o.exit !== '0') parts.push(`exit=${o.exit}`)

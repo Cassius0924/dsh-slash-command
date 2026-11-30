@@ -1,10 +1,13 @@
 /** 当前宿主的窄适配面：兼容判断集中在此，不把宿主诊断散布到业务逻辑。 */
+import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { redactSecrets, type CommandSource, type SlashCommand } from './core.ts'
+import { StringDecoder } from 'node:string_decoder'
+import { execArgs, redactSecrets, scrubEnv, type CommandSource, type ExecOutcome, type SlashCommand } from './core.ts'
 
 const LEGACY_GLOBAL_SUFFIX = " (for a per-agent variant, mount a command-injected plugin under that agent's `agent.ctx`)"
+const MAX_BUFFER = 4 * 1024 * 1024
 
 /** 当前宿主抛普通 Error；未来结构化 code 可优先使用，不接受无边界前缀匹配。 */
 export function isCommandConflict(error: unknown, name: string): boolean {
@@ -18,13 +21,69 @@ export function isCommandConflict(error: unknown, name: string): boolean {
   return e.message === base || e.message === `${base} in this scope` || e.message === `${base}${LEGACY_GLOBAL_SUFFIX}`
 }
 
-export function execFailureExit(error: { code?: unknown; killed?: boolean; signal?: string }, aborted: boolean): string {
-  if (aborted) return 'cancelled'
-  if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'output-limit'
-  if (typeof error.code === 'number') return String(error.code)
-  if (error.killed) return `timeout(${error.signal ?? 'killed'})`
-  if (error.code === 'ENOENT' || error.code === 'EACCES') return `spawn(${error.code})`
-  return String(error.code ?? error.signal ?? 'error')
+export function runExec(cmd: SlashCommand, rawInput: string, cwd: string, signal: AbortSignal): Promise<ExecOutcome> {
+  const { env, argv } = execArgs(rawInput)
+  const start = performance.now()
+  return new Promise(resolve => {
+    const finish = (exit: string, stdout = '', stderr = ''): void => resolve({
+      exit, stdout, stderr, cwd, elapsedMs: Math.max(0, Math.round(performance.now() - start)),
+      captureTruncated: exit === 'output-limit',
+    })
+    if (signal.aborted) return finish('cancelled')
+    const detached = process.platform !== 'win32'
+    const launchFailure = (error: NodeJS.ErrnoException): string => `spawn(${error.code ?? 'error'})`
+    let child
+    try {
+      child = spawn('/bin/bash', ['-lc', cmd.command!, 'dsh-slash-command', ...argv], {
+        cwd, detached, stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...scrubEnv(process.env, cmd.passEnv), ...env },
+      })
+    } catch (error) { return finish(launchFailure(error as NodeJS.ErrnoException)) }
+
+    let exit: string | undefined
+    const stop = (reason: string): void => {
+      if (exit !== undefined) return
+      exit = reason
+      // Descendants can keep the pipes open or continue running after Bash exits.
+      if (detached && child.pid !== undefined) {
+        try { process.kill(-child.pid, 'SIGKILL') } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill('SIGKILL')
+        }
+      } else child.kill('SIGKILL')
+    }
+    const cancel = (): void => stop('cancelled')
+    const timer = setTimeout(() => stop('timeout(SIGKILL)'), cmd.timeoutMs!)
+    signal.addEventListener('abort', cancel, { once: true })
+
+    const capture = (stream: typeof child.stdout): (() => string) => {
+      const chunks: Buffer[] = []
+      let size = 0
+      let truncated = false
+      stream.on('data', (chunk: Buffer) => {
+        const remaining = MAX_BUFFER - size
+        if (remaining > 0) {
+          chunks.push(chunk.subarray(0, remaining))
+          size += Math.min(chunk.length, remaining)
+        }
+        if (chunk.length > remaining) {
+          truncated = true
+          stop('output-limit')
+        }
+      })
+      return () => {
+        const bytes = Buffer.concat(chunks, size)
+        return truncated ? new StringDecoder('utf8').write(bytes) : bytes.toString('utf8')
+      }
+    }
+    const stdout = capture(child.stdout)
+    const stderr = capture(child.stderr)
+    child.on('error', error => { exit ??= launchFailure(error) })
+    child.once('close', (code, childSignal) => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', cancel)
+      finish(exit ?? String(code ?? childSignal ?? 'error'), stdout(), stderr())
+    })
+  })
 }
 
 export interface CommandSnapshot {

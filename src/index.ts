@@ -4,24 +4,22 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { execFile } from 'node:child_process'
 import { watch } from 'node:fs'
 import { mkdir, readFile, rename, writeFile, unlink, stat } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import {
-  commandStatus, composeAlias, composePrompt, execArgs, execOutput, expandNames, formatExecResult, parseSlashLine, redactSecrets, scrubEnv, secretValues, validateConfig,
-  type CommandSource, type CommandStatus, type ExecOutcome, type FieldError, type SlashCommand,
+  commandStatus, composeAlias, composePrompt, execOutput, expandNames, formatExecResult, parseSlashLine, redactSecrets, secretValues, validateConfig,
+  type CommandSource, type CommandStatus, type FieldError, type SlashCommand,
 } from './core.ts'
-import { execFailureExit, isCommandConflict, snapshotOf, SnapshotStore, type CommandSnapshot } from './host.ts'
+import { isCommandConflict, runExec, snapshotOf, SnapshotStore, type CommandSnapshot } from './host.ts'
 
 export const name = 'dsh-slash-command'
 export const inject = ['commands', 'connection', 'workingDirectory', 'agents']
 
 const READ_PATH = '/api/dsh-slash-command/read'
 const SAVE_PATH = '/api/dsh-slash-command/save'
-const MAX_BUFFER = 4 * 1024 * 1024
 const MAX_BODY = 1024 * 1024
 /** alias 链最大深度，防 a → b → a 这类循环。 */
 const MAX_ALIAS_DEPTH = 8
@@ -99,27 +97,6 @@ async function workspaceOf(ctx: Context, agent: AgentFace, signal: AbortSignal):
   const wd = Reflect.get(ctx, 'workingDirectory') as WorkingDirectoryFace | undefined
   if (!wd) throw new Error('Session working directory service is unavailable')
   return wd.ensure(agent, signal)
-}
-
-function runExec(cmd: SlashCommand, rawInput: string, cwd: string, signal: AbortSignal): Promise<ExecOutcome> {
-  const { env, argv } = execArgs(rawInput)
-  const command = cmd.command!
-  const timeout = cmd.timeoutMs!
-  const start = performance.now()
-  return new Promise((resolve) => {
-    const done = (outcome: ExecOutcome): void => resolve({ ...outcome, cwd, elapsedMs: Math.max(0, Math.round(performance.now() - start)) })
-    // bash -c script name args…：argv 成为 $1…，脚本文本里不拼任何用户输入
-    execFile('/bin/bash', ['-lc', command, 'dsh-slash-command', ...argv], {
-      // 对标 Hermes：dsh 进程环境里有各家 API key，子进程默认拿不到
-      cwd, timeout, maxBuffer: MAX_BUFFER, signal, env: { ...scrubEnv(process.env, cmd.passEnv), ...env },
-    }, (err, stdout, stderr) => {
-      if (err === null) return done({ exit: '0', stdout, stderr })
-      const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string }
-      const exit = execFailureExit(e, signal.aborted)
-      if (typeof e.code === 'number' && !signal.aborted) return done({ exit, stdout, stderr })
-      done({ exit, stdout, captureTruncated: e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', stderr: stderr + (stderr === '' || stderr.endsWith('\n') ? '' : '\n') + e.message })
-    })
-  })
 }
 
 function makeHandler(ctx: Context, commands: CommandsFace, cmd: SlashCommand): (inv: Invocation) => Promise<Result> {

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { build } from 'esbuild'
-import { mkdtemp, mkdir, readFile, writeFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, writeFile, readdir, rm, stat } from 'node:fs/promises'
+import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -14,7 +15,7 @@ const bundle = await build({ entryPoints: ['src/index.ts'], bundle: true, write:
 }] })
 const { apply, inject } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`)
 const hostBundle = await build({ entryPoints: ['src/host.ts'], bundle: true, write: false, platform: 'node', format: 'esm' })
-const { execFailureExit, isCommandConflict, SnapshotStore } = await import(`data:text/javascript;base64,${Buffer.from(hostBundle.outputFiles[0].text).toString('base64')}`)
+const { isCommandConflict, SnapshotStore } = await import(`data:text/javascript;base64,${Buffer.from(hostBundle.outputFiles[0].text).toString('base64')}`)
 const command = name => ({ name, description: name, type: 'prompt', prompt: 'hello' })
 
 async function fixture(t, initial = [command('old')]) {
@@ -215,16 +216,6 @@ test('conflict adapter recognizes structured codes and exact current host diagno
   }
 })
 
-test('exec exit classification distinguishes cancellation, output limits, timeout and spawn errors', () => {
-  assert.equal(execFailureExit({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', killed: true }, false), 'output-limit')
-  assert.equal(execFailureExit({ code: 'ABORT_ERR', killed: true }, true), 'cancelled')
-  assert.equal(execFailureExit({ code: 9, killed: true }, true), 'cancelled')
-  assert.equal(execFailureExit({ killed: true, signal: 'SIGTERM' }, false), 'timeout(SIGTERM)')
-  assert.equal(execFailureExit({ code: 'ENOENT' }, false), 'spawn(ENOENT)')
-  assert.equal(execFailureExit({ code: 'EACCES' }, false), 'spawn(EACCES)')
-  assert.equal(execFailureExit({ code: 3 }, false), '3')
-})
-
 test('read and save expose per-command and per-entry activation state', async t => {
   const f = await fixture(t)
   const { revision } = await f.read()
@@ -347,7 +338,79 @@ test('real exec output-limit and timeout remain distinct failure outcomes', asyn
   assert.equal(snapshot.exec.captureTruncated, true)
   assert.equal(snapshot.exec.exit, 'output-limit')
   const slow = await f.registered.get('slow').handler({ agent, rawInput: '', signal })
-  assert.match(slow.text, /exit=timeout\(SIGTERM\)$/)
+  assert.match(slow.text, /exit=timeout\(SIGKILL\)$/)
+})
+
+test('shell reports a spawn failure without echoing oversized arguments and distinguishes a direct signal', async t => {
+  const f = await fixture(t, [
+    { name: 'signal', description: 'signal', type: 'exec', command: 'kill -TERM "$$"' },
+  ])
+  const agent = f.agent()
+  await f.read()
+  const handler = f.registered.get('signal').handler
+  const signal = new AbortController().signal
+  const killed = await handler({ agent, rawInput: '', signal })
+  assert.equal(killed.kind, 'error')
+  assert.match(killed.text, /exit=SIGTERM$/)
+  const oversized = await handler({ agent, rawInput: 'sample'.repeat(64_000), signal })
+  assert.equal(oversized.kind, 'error')
+  assert.match(oversized.text, /exit=spawn\(E2BIG\)$/)
+  assert.doesNotMatch(oversized.text, /samplesample/)
+})
+
+test('shell timeout stops descendants in its own invocation and omits script text from errors', async t => {
+  const f = await fixture(t, [
+    { name: 'slow', description: 'slow', type: 'exec', command: "(sleep 0.4; touch delayed) & wait", timeoutMs: 100 },
+    { name: 'independent', description: 'independent', type: 'exec', command: 'sleep 0.4; printf finished' },
+  ])
+  const agent = f.agent()
+  await f.read()
+  const inv = { agent, rawInput: '', signal: new AbortController().signal }
+  const [slow, independent] = await Promise.all([
+    f.registered.get('slow').handler(inv),
+    f.registered.get('independent').handler(inv),
+  ])
+  assert.equal(independent.kind, 'success')
+  assert.match(independent.text, /^finished\n/)
+  await assert.rejects(stat(join(f.dir, 'delayed')), { code: 'ENOENT' })
+  assert.equal(slow.kind, 'error')
+  assert.match(slow.text, /exit=timeout\(SIG[A-Z]+\)$/)
+  assert.doesNotMatch(slow.text, /touch delayed/)
+})
+
+test('shell cancellation stops a signal-ignoring descendant and persists cancellation', async t => {
+  const f = await fixture(t, [
+    { name: 'run', description: 'run', type: 'exec', command: "(trap '' TERM; touch ready; sleep 0.5; touch delayed) & wait" },
+  ])
+  const agent = f.agent()
+  await f.read()
+  const controller = new AbortController()
+  const pending = f.registered.get('run').handler({ agent, commandId: 'cancelled-id', rawInput: '', signal: controller.signal })
+  try {
+    const until = Date.now() + 1500
+    while (!(await stat(join(f.dir, 'ready')).catch(() => undefined))) {
+      assert.ok(Date.now() < until, 'descendant did not start')
+      await delay(10)
+    }
+  } finally { controller.abort() }
+  const result = await pending
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /exit=cancelled$/)
+  await delay(550)
+  await assert.rejects(stat(join(f.dir, 'delayed')), { code: 'ENOENT' })
+  const { snapshot } = await (await f.request('snapshot?commandId=cancelled-id')).json()
+  assert.equal(snapshot.exec.exit, 'cancelled')
+})
+
+test('shell timeout remains a failure when the script traps TERM and exits cleanly', async t => {
+  const f = await fixture(t, [
+    { name: 'trap', description: 'trap', type: 'exec', command: "trap 'exit 0' TERM; while :; do sleep 0.05; done", timeoutMs: 100 },
+  ])
+  const agent = f.agent()
+  await f.read()
+  const result = await f.registered.get('trap').handler({ agent, rawInput: '', signal: new AbortController().signal })
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /exit=timeout\(SIG[A-Z]+\)$/)
 })
 
 test('workspace config is opt-in, scoped, revision-checked and lower precedence than host/global', async t => {
