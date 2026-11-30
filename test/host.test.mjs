@@ -439,6 +439,34 @@ test('global save rejects lookalike JSON types and leaves disk unchanged', async
   assert.equal(await readFile(f.file, 'utf8'), before)
 })
 
+test('browser mutations use the public authority on DSH bridge requests', async t => {
+  const f = await fixture(t)
+  f.agent()
+  const { revision } = await f.read()
+  await mkdir(join(f.dir, '.dsh'))
+  await writeFile(join(f.dir, '.dsh', 'slash-commands.json'), JSON.stringify({ commands: [command('local')] }))
+  const project = await (await f.request('project?sessionId=session-1')).json()
+  const post = (path, origin, body) => f.routes.get(`/api/dsh-slash-command/${path}`)(new Request(`http://dsh.internal/api/dsh-slash-command/${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', host: 'harness.example:443', origin }, body: JSON.stringify(body),
+  }))
+  const body = { commands: [command('new')], revision }
+  assert.equal((await post('save', 'https://other.example', body)).status, 403)
+  assert.equal((await post('save', 'https://harness.example', body)).status, 200)
+  const approval = { sessionId: 'session-1', revision: project.revision }
+  assert.equal((await post('project/enable', 'https://harness.example', approval)).status, 200)
+  assert.equal((await post('project/disable', 'https://harness.example', approval)).status, 200)
+})
+
+test('global and project mutation limits count request bytes', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  const padding = '界'.repeat(360_000)
+  assert.equal((await f.request('save', { commands: [], revision, padding })).status, 413)
+  assert.equal((await f.request('project/enable', { sessionId: 'session-1', padding })).status, 413)
+  assert.equal((await f.request('project/disable', { sessionId: 'session-1', padding })).status, 413)
+  assert.equal((await f.read()).revision, revision)
+})
+
 test('project enable rejects invalid config without changing global configuration', async t => {
   const f = await fixture(t)
   f.agent()

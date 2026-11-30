@@ -62,13 +62,32 @@ const configPath = (): string => join(process.env.DSH_HOME ?? join(homedir(), '.
 const json = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } })
 
-function validateMutationRequest(request: Request): Response | undefined {
+function matchesOrigin(request: Request, origin: string): boolean {
+  const url = new URL(request.url)
+  if (url.origin !== 'http://dsh.internal') return origin === url.origin
+  // DSH's HTTP bridge uses a synthetic URL and preserves the browser-facing Host header.
+  const host = request.headers.get('host')
+  if (!host || /[\s/\\@?#]/.test(host)) return false
+  try {
+    const source = new URL(origin)
+    return source.origin === origin && (source.protocol === 'http:' || source.protocol === 'https:')
+      && new URL(`${source.protocol}//${host}`).origin === source.origin
+  } catch { return false }
+}
+
+async function mutationBody(request: Request): Promise<{ data: unknown } | Response> {
   if (!/^application\/json(?:\s*;|\s*$)/i.test(request.headers.get('content-type') ?? '')) {
     return json(415, { ok: false, errors: [{ code: 'type', message: 'content-type must be application/json' }] })
   }
   const origin = request.headers.get('origin')
-  if (origin !== null && origin !== new URL(request.url).origin) return json(403, { ok: false, errors: [{ code: 'type', message: 'cross-origin request rejected' }] })
-  return undefined
+  if (origin !== null && !matchesOrigin(request, origin)) return json(403, { ok: false, errors: [{ code: 'type', message: 'cross-origin request rejected' }] })
+  try {
+    const bytes = await request.arrayBuffer()
+    if (bytes.byteLength > MAX_BODY) return json(413, { ok: false, errors: [{ code: 'range', message: 'body too large' }] })
+    return { data: JSON.parse(new TextDecoder().decode(bytes)) }
+  } catch {
+    return json(400, { ok: false, errors: [{ code: 'type', message: 'body is not valid JSON' }] })
+  }
 }
 
 function steerText(agent: AgentFace, text: string): void {
@@ -344,12 +363,9 @@ export function apply(ctx: Context): void {
   for (const action of ['enable', 'disable'] as const) connection.fetch.register({
     path: `/api/dsh-slash-command/project/${action}`, methods: ['POST'], requestBody: 'buffered',
     fetch: async request => {
-      const rejected = validateMutationRequest(request)
-      if (rejected) return rejected
-      const body = await request.text()
-      if (body.length > MAX_BODY) return json(413, { ok: false })
-      let raw: { sessionId?: unknown; revision?: unknown }
-      try { raw = JSON.parse(body) } catch { return json(400, { ok: false, error: 'body is not valid JSON' }) }
+      const body = await mutationBody(request)
+      if (body instanceof Response) return body
+      const raw = body.data as { sessionId?: unknown; revision?: unknown } | null
       return serial(async () => {
         try {
           if (stopped) throw new Error('Plugin is disposed')
@@ -359,7 +375,7 @@ export function apply(ctx: Context): void {
             return json(200, { ok: true, ...await projectView(agent, request.signal) })
           }
           const config = await projectConfig(agent, request.signal)
-          if (typeof raw.revision !== 'string') return json(428, { ok: false, error: 'Read workspace configuration before enabling' })
+          if (typeof raw?.revision !== 'string') return json(428, { ok: false, error: 'Read workspace configuration before enabling' })
           if (raw.revision !== config.revision) return json(409, { ok: false, error: 'Workspace configuration changed; read before enabling' })
           if (config.errors.length) return json(400, { ok: false, errors: config.errors })
           if (!config.exists) return json(404, { ok: false, error: 'Workspace configuration does not exist' })
@@ -457,13 +473,9 @@ export function apply(ctx: Context): void {
     methods: ['POST'],
     requestBody: 'buffered',
     fetch: async (request) => {
-      // 非简单 content-type 强制浏览器预检，宿主不开放跨站保存。
-      const rejected = validateMutationRequest(request)
-      if (rejected) return rejected
-      const body = await request.text()
-      if (body.length > MAX_BODY) return json(413, { ok: false, errors: [{ code: 'range', message: 'body too large' }] })
-      let raw: unknown
-      try { raw = JSON.parse(body) } catch { return json(400, { ok: false, errors: [{ code: 'type', message: 'body is not valid JSON' }] }) }
+      const body = await mutationBody(request)
+      if (body instanceof Response) return body
+      const raw = body.data
       const { commands: valid, errors } = validateConfig(raw)
       if (errors.length > 0) return json(400, { ok: false, errors })
       const expected = (raw as { revision?: unknown }).revision
