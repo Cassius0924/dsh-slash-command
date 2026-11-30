@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { build } from 'esbuild'
+import { execFileSync } from 'node:child_process'
 import { mkdtemp, mkdir, readFile, writeFile, readdir, rm, stat } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
@@ -17,6 +18,17 @@ const { apply, inject } = await import(`data:text/javascript;base64,${Buffer.fro
 const hostBundle = await build({ entryPoints: ['src/host.ts'], bundle: true, write: false, platform: 'node', format: 'esm' })
 const { isCommandConflict, SnapshotStore } = await import(`data:text/javascript;base64,${Buffer.from(hostBundle.outputFiles[0].text).toString('base64')}`)
 const command = name => ({ name, description: name, type: 'prompt', prompt: 'hello' })
+const deferred = () => {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
+async function writeProject(cwd, commands = [command('local')]) {
+  const dir = join(cwd, '.dsh')
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'slash-commands.json'), JSON.stringify({ commands }))
+}
 
 async function fixture(t, initial = [command('old')]) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-slash-test-'))
@@ -31,7 +43,7 @@ async function fixture(t, initial = [command('old')]) {
   const routes = new Map()
   const cleanups = []
   const listeners = new Map()
-  const emit = name => { for (const fn of listeners.get(name) ?? []) fn() }
+  const emit = (name, payload) => { for (const fn of listeners.get(name) ?? []) fn(payload) }
   const ctx = {
     on(name, fn) { const list = listeners.get(name) ?? []; list.push(fn); listeners.set(name, list) },
     commands: {
@@ -78,21 +90,30 @@ async function fixture(t, initial = [command('old')]) {
     agent.cwd = cwd
     ctx.workingDirectory = { ensure: async a => a.cwd ?? dir }
     agent.ctx = { plugin(plugin) {
-      const names = []
-      const dispose = async () => { for (const name of names) entries.delete(name); emit('commands/change') }
+      const registered = []
+      const dispose = async () => { for (const unregister of registered) unregister() }
       const scope = Promise.resolve().then(() => plugin.apply({ commands: { register(def) {
         if (entries.has(def.name)) throw new Error(`command "${def.name}" is already registered in this scope`)
         entries.set(def.name, def)
-        names.push(def.name)
         emit('commands/change')
-        return () => { entries.delete(def.name); emit('commands/change') }
+        const unregister = () => {
+          if (entries.get(def.name) !== def) return
+          entries.delete(def.name)
+          emit('commands/change')
+        }
+        registered.push(unregister)
+        return unregister
       } } }))
       scope.dispose = dispose
       return scope
     } }
     return agent
   }
-  return { dir, file, ctx, registered, scoped, routes, request, agent, read, save, dispose }
+  const detachAgent = agent => {
+    agents.delete(agent.session.id)
+    emit('agent/disposed', { agent })
+  }
+  return { dir, file, ctx, registered, scoped, routes, request, agent, detachAgent, read, save, dispose }
 }
 
 test('workspace service is declared and shell runs in the session directory', async t => {
@@ -457,6 +478,21 @@ test('new host registrations invalidate projects while separate project scopes s
   assert.equal(f.ctx.commands.find(two, 'local'), undefined)
 })
 
+test('disposing an agent removes its workspace scope while retaining another session', async t => {
+  const f = await fixture(t)
+  const one = f.agent('one')
+  const two = f.agent('two')
+  await writeProject(f.dir)
+  for (const sessionId of ['one', 'two']) {
+    const config = await (await f.request(`project?sessionId=${sessionId}`)).json()
+    assert.equal((await f.request('project/enable', { sessionId, revision: config.revision })).status, 200)
+  }
+  f.detachAgent(one)
+  await f.read()
+  assert.equal(f.ctx.commands.find(one, 'local'), undefined)
+  assert.ok(f.ctx.commands.find(two, 'local'))
+})
+
 test('workspace changes invalidate approved bytes and cwd rather than executing changed files', async t => {
   const f = await fixture(t)
   const agent = f.agent()
@@ -480,6 +516,131 @@ test('workspace changes invalidate approved bytes and cwd rather than executing 
   const moved = await (await f.request('project?sessionId=session-1')).json()
   assert.equal(moved.enabled, false)
   assert.equal(moved.exists, false)
+})
+
+test('restoring an edited project file still requires approval once a change was observed', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await writeProject(f.dir)
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  await f.request('project/enable', { sessionId: 'session-1', revision: config.revision })
+  const handler = f.ctx.commands.find(agent, 'local').handler
+  const inv = { agent, rawInput: '', signal: new AbortController().signal }
+  await writeProject(f.dir, [command('changed')])
+  assert.equal((await handler(inv)).kind, 'error')
+  await writeProject(f.dir)
+  assert.equal((await handler(inv)).kind, 'error')
+  assert.equal((await (await f.request('project?sessionId=session-1')).json()).enabled, false)
+})
+
+test('workspace approval is bound to the inspected directory even for identical files', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  const other = join(f.dir, 'other')
+  await Promise.all([writeProject(f.dir), writeProject(other)])
+  const inspected = await (await f.request('project?sessionId=session-1')).json()
+  agent.cwd = other
+  const response = await f.request('project/enable', { sessionId: 'session-1', revision: inspected.revision })
+  assert.equal(response.status, 409)
+  assert.equal(f.ctx.commands.find(agent, 'local'), undefined)
+})
+
+test('workspace shell execution uses the directory whose configuration it checked', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  const other = join(f.dir, 'other')
+  await mkdir(other)
+  await writeProject(f.dir, [{ name: 'local', description: 'local', type: 'exec', command: 'pwd' }])
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  await f.request('project/enable', { sessionId: 'session-1', revision: config.revision })
+  f.ctx.workingDirectory.ensure = async () => {
+    const cwd = agent.cwd
+    agent.cwd = other
+    return cwd
+  }
+  const result = await f.ctx.commands.find(agent, 'local').handler({ agent, rawInput: '', signal: new AbortController().signal })
+  assert.equal(result.kind, 'success')
+  assert.equal(result.text.split('\n')[0], f.dir)
+})
+
+test('an in-flight workspace command cannot reuse a later activation of the same revision', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await writeProject(f.dir)
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  const enable = () => f.request('project/enable', { sessionId: 'session-1', revision: config.revision })
+  await enable()
+  const blocked = deferred()
+  const ensure = f.ctx.workingDirectory.ensure
+  f.ctx.workingDirectory.ensure = () => blocked.promise
+  const pending = f.ctx.commands.find(agent, 'local').handler({ agent, rawInput: '', signal: new AbortController().signal })
+  f.ctx.workingDirectory.ensure = ensure
+  try {
+    await f.request('project/disable', { sessionId: 'session-1' })
+    assert.equal((await enable()).status, 200)
+  } finally { blocked.resolve(f.dir) }
+  assert.equal((await pending).kind, 'error')
+})
+
+test('host registry changes invalidate workspace handlers before queued cleanup', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  const other = f.agent('blocking-session')
+  await writeProject(f.dir)
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  await f.request('project/enable', { sessionId: 'session-1', revision: config.revision })
+  const blocked = deferred()
+  const entered = deferred()
+  f.ctx.workingDirectory.ensure = async a => {
+    if (a === other) {
+      entered.resolve()
+      return blocked.promise
+    }
+    return f.dir
+  }
+  const pending = f.request('project?sessionId=blocking-session')
+  await entered.promise
+  try {
+    f.ctx.commands.register({ ...command('local'), handler: () => ({ kind: 'success', text: 'host' }) })
+    const result = await f.ctx.commands.find(agent, 'local').handler({ agent, rawInput: '', signal: new AbortController().signal })
+    assert.equal(result.kind, 'error')
+  } finally {
+    blocked.resolve(f.dir)
+    await pending
+    await f.read()
+  }
+  assert.equal((await f.ctx.commands.find(agent, 'local').handler()).text, 'host')
+})
+
+test('workspace enable reports a conflict if the configuration changes during registration', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await writeProject(f.dir)
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  const plugin = agent.ctx.plugin
+  agent.ctx.plugin = definition => {
+    const scope = plugin(definition)
+    return Object.assign(scope.then(() => writeProject(f.dir, [command('changed')])), { dispose: scope.dispose })
+  }
+  const response = await f.request('project/enable', { sessionId: 'session-1', revision: config.revision })
+  assert.equal(response.status, 409)
+  assert.equal(f.ctx.commands.find(agent, 'local'), undefined)
+})
+
+test('a non-regular project config cannot block reads or queued saves', { skip: process.platform === 'win32', timeout: 2000 }, async t => {
+  const f = await fixture(t)
+  f.agent()
+  const { revision } = await f.read()
+  const directory = join(f.dir, '.dsh')
+  await mkdir(directory)
+  execFileSync('mkfifo', [join(directory, 'slash-commands.json')])
+  const [response, saved] = await Promise.all([
+    f.request('project?sessionId=session-1'),
+    f.save([command('changed')], revision),
+  ])
+  assert.equal(response.status, 400)
+  assert.match((await response.json()).errors[0].message, /regular file/)
+  assert.equal(saved.status, 200)
 })
 
 test('workspace endpoints validate bodies and explicit disable removes scoped names', async t => {

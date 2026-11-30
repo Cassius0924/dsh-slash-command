@@ -4,8 +4,8 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { watch } from 'node:fs'
-import { mkdir, readFile, rename, writeFile, unlink, stat } from 'node:fs/promises'
+import { constants, watch } from 'node:fs'
+import { mkdir, open, readFile, rename, writeFile, unlink, stat } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -32,7 +32,20 @@ interface AgentFace {
   ctx?: Context
   session?: { id: string }
 }
-interface Invocation { agent: AgentFace; commandId?: string; rawInput: string; signal: AbortSignal; [ALIAS_DEPTH]?: number; snapshot?: CommandSnapshot }
+interface WorkspaceApproval {
+  cwd: string
+  isCurrent: () => boolean
+  changed: Result
+}
+interface Invocation {
+  agent: AgentFace
+  commandId?: string
+  rawInput: string
+  signal: AbortSignal
+  [ALIAS_DEPTH]?: number
+  snapshot?: CommandSnapshot
+  workspace?: WorkspaceApproval
+}
 interface CommandDef {
   name: string
   description: string
@@ -123,12 +136,15 @@ function makeHandler(ctx: Context, commands: CommandsFace, cmd: SlashCommand): (
     if (inv.rawInput.includes('\0')) return { kind: 'error', text: `/${cmd.name}: shell arguments contain a null character` }
     let cwd: string
     try {
-      cwd = cmd.cwd === undefined || cmd.cwd === 'workspace' ? await workspaceOf(ctx, inv.agent, inv.signal) : cmd.cwd
+      cwd = cmd.cwd === undefined || cmd.cwd === 'workspace'
+        ? inv.workspace?.cwd ?? await workspaceOf(ctx, inv.agent, inv.signal)
+        : cmd.cwd
       if (!(await stat(cwd)).isDirectory()) throw new Error(`${cwd}: not a directory`)
       inv.signal.throwIfAborted()
     } catch (e) {
       return { kind: 'error', text: `/${cmd.name}: working directory: ${redactSecrets(String(e), secretValues(process.env))}` }
     }
+    if (inv.workspace && !inv.workspace.isCurrent()) return inv.workspace.changed
     // 对标 Hermes quick_commands：只在本机执行并回显，不 steer、不触发模型回合。
     const outcome = await runExec(cmd, inv.rawInput, cwd, inv.signal)
     // 结果会写进会话记录，先遮蔽再显示
@@ -153,10 +169,12 @@ export function apply(ctx: Context): void {
   const snapshots = new SnapshotStore(join(dirname(file), 'slash-command-snapshots'))
   const historyHandler = (cmd: SlashCommand, entryName: string, source: CommandSource): CommandDef['handler'] => {
     const handler = makeHandler(ctx, commands, cmd)
+    const execute = (inv: Invocation): Result | Promise<Result> =>
+      inv.workspace && !inv.workspace.isCurrent() ? inv.workspace.changed : handler(inv)
     return async inv => {
       inv.signal.throwIfAborted()
       // Nested aliases share the outer lifecycle id and retain its original identity.
-      if (inv.snapshot || !inv.commandId || !inv.agent.session?.id) return handler(inv)
+      if (inv.snapshot || !inv.commandId || !inv.agent.session?.id) return execute(inv)
       const snapshot = snapshotOf(cmd, entryName, source, inv.agent.session.id, inv.commandId, secretValues(process.env))
       const persist = async (): Promise<void> => {
         try { await snapshots.save(snapshot) } catch (e) { ctx.logger.warn(`dsh-slash-command: snapshot failed: ${String(e)}`) }
@@ -164,7 +182,7 @@ export function apply(ctx: Context): void {
       await persist()
       try {
         inv.signal.throwIfAborted()
-        const result = await handler({ ...inv, snapshot })
+        const result = await execute({ ...inv, snapshot })
         snapshot.outcome = result.kind
         return result
       } catch (e) {
@@ -262,15 +280,24 @@ export function apply(ctx: Context): void {
     })
   }
 
-  interface ProjectState {
+  interface ProjectConfig {
     cwd: string
+    path: string
     revision: string
     commands: SlashCommand[]
+    errors: FieldError[]
+    exists: boolean
+  }
+  interface ProjectState {
+    revision: string
+    registryVersion: number
+    stale: boolean
     commandStatuses: CommandStatus[]
-    dispose: () => Promise<unknown>
+    dispose: () => Promise<void>
   }
   const projects = new Map<AgentFace, ProjectState>()
   let projectRegistryDepth = 0
+  let registryVersion = 0
   const agents = Reflect.get(ctx, 'agents') as { get(id: string): AgentFace | undefined }
   const projectAgent = (id: unknown): AgentFace => {
     if (typeof id !== 'string' || id.length === 0) throw new Error('sessionId is required')
@@ -278,43 +305,67 @@ export function apply(ctx: Context): void {
     if (!agent?.ctx) throw new Error('Live session with scoped commands is required')
     return agent
   }
-  const projectConfig = async (agent: AgentFace, signal: AbortSignal): Promise<{ cwd: string; path: string; revision: string; commands: SlashCommand[]; errors: FieldError[]; exists: boolean }> => {
+  const projectConfig = async (agent: AgentFace, signal: AbortSignal): Promise<ProjectConfig> => {
     const cwd = await workspaceOf(ctx, agent, signal)
     const path = join(cwd, '.dsh', 'slash-commands.json')
-    let text: string
+    const digest = createHash('sha256').update(cwd).update('\0')
+    let handle
     try {
-      if ((await stat(path)).size > MAX_BODY) throw new Error('workspace config is too large')
-      text = await readFile(path, 'utf8')
+      handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { cwd, path, revision: revision(''), commands: [], errors: [], exists: false }
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { cwd, path, revision: digest.digest('hex'), commands: [], errors: [], exists: false }
       throw e
     }
-    try { return { cwd, path, revision: revision(text), ...validateConfig(JSON.parse(text)), exists: true } } catch (e) {
-      return { cwd, path, revision: revision(text), commands: [], errors: [{ code: 'type', message: String(e) }], exists: true }
+    let data: Buffer
+    try {
+      const info = await handle.stat()
+      if (!info.isFile()) throw new Error('workspace config must be a regular file')
+      if (info.size > MAX_BODY) throw new Error('workspace config is too large')
+      const chunks: Buffer[] = []
+      let length = 0
+      // Limit the descriptor read as well: the file may grow after stat.
+      for await (const chunk of handle.createReadStream({ end: MAX_BODY, signal })) {
+        chunks.push(chunk)
+        length += chunk.length
+      }
+      if (length > MAX_BODY) throw new Error('workspace config is too large')
+      data = Buffer.concat(chunks, length)
+    } finally { await handle.close() }
+    const rev = digest.update(data).digest('hex')
+    try { return { cwd, path, revision: rev, ...validateConfig(JSON.parse(data.toString('utf8'))), exists: true } } catch (e) {
+      return { cwd, path, revision: rev, commands: [], errors: [{ code: 'type', message: String(e) }], exists: true }
     }
   }
   const disableProject = async (agent: AgentFace): Promise<void> => {
     const state = projects.get(agent)
     projects.delete(agent)
-    projectRegistryDepth++
     try { await state?.dispose() } catch (e) { ctx.logger.warn(`dsh-slash-command: workspace cleanup failed: ${String(e)}`) }
-    finally { projectRegistryDepth-- }
   }
-  // Registry changes may introduce a new global owner after explicit project activation.
-  // Invalidate the opt-in scope instead of letting a stale scoped definition shadow it.
-  const on = Reflect.get(ctx, 'on') as ((event: string, listener: () => void) => unknown) | undefined
+  // Invalidate immediately because the host resolves scoped handlers before global ones.
+  const on = Reflect.get(ctx, 'on') as ((event: string, listener: (payload: { agent: AgentFace }) => void) => unknown) | undefined
   if (typeof on === 'function') on.call(ctx, 'commands/change', () => {
-    if (!projects.size || projectRegistryDepth > 0) return
-    void serial(async () => { for (const agent of projects.keys()) await disableProject(agent) })
+    if (projectRegistryDepth > 0) return
+    registryVersion++
+    if (!projects.size) return
+    void serial(async () => {
+      for (const [agent, state] of projects) {
+        if (state.registryVersion !== registryVersion) await disableProject(agent)
+      }
+    })
+  })
+  if (typeof on === 'function') on.call(ctx, 'agent/disposed', ({ agent }) => {
+    void serial(async () => { await disableProject(agent) })
+  })
+  const viewProject = (config: ProjectConfig, state?: ProjectState, stale = false): Record<string, unknown> => ({
+    ...config, enabled: state !== undefined, needsReload: stale, precedence: 'host/global > workspace',
+    commandStatuses: state?.commandStatuses ?? config.commands.map(c => commandStatus(c, [], [], 'workspace')),
   })
   const projectView = async (agent: AgentFace, signal: AbortSignal): Promise<Record<string, unknown>> => {
     const config = await projectConfig(agent, signal)
     const state = projects.get(agent)
-    const stale = !!state && (state.cwd !== config.cwd || state.revision !== config.revision)
+    const stale = !!state && (state.stale || state.revision !== config.revision || state.registryVersion !== registryVersion)
     if (stale) await disableProject(agent)
-    const enabled = !!state && !stale
-    return { ...config, enabled, needsReload: stale, precedence: 'host/global > workspace',
-      commandStatuses: enabled ? state.commandStatuses : config.commands.map(c => commandStatus(c, [], [], 'workspace')) }
+    return viewProject(config, stale ? undefined : state, stale)
   }
 
   connection.fetch.register({
@@ -358,7 +409,13 @@ export function apply(ctx: Context): void {
           if (config.errors.length) return json(400, { ok: false, errors: config.errors })
           if (!config.exists) return json(404, { ok: false, error: 'Workspace configuration does not exist' })
           await disableProject(agent)
+          const registeringVersion = registryVersion
           const statuses: CommandStatus[] = []
+          const registrations: (() => void)[] = []
+          let state: ProjectState | undefined
+          const isLive = (): boolean => !!agent.session && agents.get(agent.session.id) === agent
+          const isCurrent = (): boolean =>
+            !stopped && isLive() && state !== undefined && projects.get(agent) === state && !state.stale && state.registryVersion === registryVersion
           const scope = agent.ctx!.plugin({ inject: ['commands'], apply: (inner: Context) => {
             const registry = Reflect.get(inner, 'commands') as CommandsFace
             projectRegistryDepth++
@@ -369,15 +426,19 @@ export function apply(ctx: Context): void {
                 for (const n of expandNames(cmd)) {
                   if (commands.find(agent, n)) { occupied.push(n); continue }
                   const handler = historyHandler(cmd, n, 'workspace')
+                  const changed: Result = { kind: 'error', text: `/${n}: workspace configuration changed; enable it again before execution` }
                   try {
-                    registry.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler: async inv => {
+                    registrations.push(registry.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler: async inv => {
+                      const approved = state
+                      if (!approved || !isCurrent()) return changed
                       const current = await projectConfig(inv.agent, inv.signal)
-                      if (current.cwd !== config.cwd || current.revision !== config.revision || projects.get(agent)?.revision !== config.revision) {
-                        return { kind: 'error', text: `/${n}: workspace configuration changed; enable it again before execution` }
+                      if (!isCurrent()) return changed
+                      if (current.revision !== config.revision) {
+                        approved.stale = true
+                        return changed
                       }
-                      if (active.some(c => expandNames(c).includes(n))) return { kind: 'error', text: `/${n}: global configuration now owns this name; enable workspace configuration again` }
-                      return handler(inv)
-                    } })
+                      return handler({ ...inv, workspace: { cwd: config.cwd, isCurrent, changed } })
+                    } }))
                     activeNames.push(n)
                   } catch (e) { if (isCommandConflict(e, n)) occupied.push(n); else throw e }
                 }
@@ -385,13 +446,23 @@ export function apply(ctx: Context): void {
               }
             } finally { projectRegistryDepth-- }
           } })
+          const dispose = async (): Promise<void> => {
+            projectRegistryDepth++
+            try { for (const unregister of registrations) unregister() } finally { projectRegistryDepth-- }
+            await scope.dispose()
+          }
           try {
             await scope
+            const current = await projectConfig(agent, request.signal)
             request.signal.throwIfAborted()
             if (stopped) throw new Error('Plugin is disposed')
-          } catch (e) { await scope.dispose(); throw e }
-          projects.set(agent, { ...config, commandStatuses: statuses, dispose: () => scope.dispose() })
-          return json(200, { ok: true, ...await projectView(agent, request.signal) })
+            if (!isLive() || current.revision !== config.revision || registryVersion !== registeringVersion) {
+              return json(409, { ok: false, error: 'Workspace or command registry changed; read before enabling' })
+            }
+            state = { revision: config.revision, registryVersion: registeringVersion, stale: false, commandStatuses: statuses, dispose }
+            projects.set(agent, state)
+            return json(200, { ok: true, ...viewProject(config, state) })
+          } finally { if (!state) await dispose() }
         } catch (e) { return json(400, { ok: false, errors: [{ code: 'type', message: String(e) }] }) }
       })
     },
