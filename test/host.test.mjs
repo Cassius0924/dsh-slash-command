@@ -177,6 +177,15 @@ test('explicit non-directory cwd fails before execution', async t => {
   assert.match(result.text, /not a directory/)
 })
 
+test('shell arguments containing NUL return a command error before launch', async t => {
+  const f = await fixture(t, [{ name: 'echo', description: 'echo', type: 'exec', command: 'printf "%s" "$ARGUMENTS"' }])
+  const agent = f.agent()
+  await f.read()
+  const result = await f.registered.get('echo').handler({ agent, rawInput: 'one\0two', signal: new AbortController().signal })
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /null character/i)
+})
+
 test('invalid hot reload preserves active commands and recovers after correction', async t => {
   const f = await fixture(t)
   await f.read()

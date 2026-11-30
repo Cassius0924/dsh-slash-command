@@ -102,6 +102,35 @@ test('alias: validation normalizes target and rejects bad/self targets', () => {
   assert.deepEqual(bad.errors.map(e => [e.index, e.field, e.code]), [[0, 'target', 'required'], [1, 'target', 'pattern'], [2, 'target', 'duplicate']])
 })
 
+test('alias targets recognize the same separators as DSH slash lines', () => {
+  for (const separator of [' ', '\t', '\r', '\n']) {
+    const target = `/review${separator}src`
+    const result = validateConfig({ commands: [{ name: 'r', description: 'd', type: 'alias', target }] })
+    assert.deepEqual(result.errors, [])
+    assert.equal(result.commands[0].target, target)
+  }
+  for (const separator of ['\u00a0', '\u2028', '\v', '/']) {
+    const target = `/review${separator}src`
+    const result = validateConfig({ commands: [{ name: 'r', description: 'd', type: 'alias', target }] })
+    assert.equal(result.errors[0]?.field, 'target')
+  }
+})
+
+test('malformed alias array entries return field errors without coercing objects', () => {
+  const { commands, errors } = validateConfig({ commands: [{ ...prompt, aliases: [{ toString: null }] }] })
+  assert.deepEqual(commands, [])
+  assert.equal(errors[0]?.field, 'aliases')
+})
+
+test('shell configuration rejects NUL characters in scripts and directories', () => {
+  const { commands, errors } = validateConfig({ commands: [
+    { ...exec, name: 'a', command: 'pwd\0' },
+    { ...exec, name: 'b', cwd: '/tmp\0' },
+  ] })
+  assert.deepEqual(commands, [])
+  assert.deepEqual(errors.map(e => e.field), ['command', 'cwd'])
+})
+
 test('alias: $ARGUMENTS in place, otherwise appended with a space', () => {
   assert.equal(composeAlias('/compact', ''), '/compact')
   assert.equal(composeAlias('/review 只看', ' src '), '/review 只看 src')

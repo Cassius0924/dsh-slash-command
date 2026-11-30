@@ -28,8 +28,11 @@ export interface FieldError {
   message: string
 }
 
-/** alias 目标：`/name` 后可跟固定参数；开头的 `/` 可省略。 */
-const TARGET_RE = /^\/?([a-z][a-z0-9_-]*)(?:\s[\s\S]*)?$/
+/** 与 DSH 的 parseCommand 保持相同的命令名边界，保留分隔符供目标 handler 解析。 */
+export function parseSlashLine(line: string): { name: string; rawInput: string } | undefined {
+  const match = /^\/([a-z][a-z0-9_-]*)(?=$|[\t\n\r ])/u.exec(line)
+  if (match) return { name: match[1]!, rawInput: line.slice(match[0].length) }
+}
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 
@@ -65,7 +68,8 @@ export function validateConfig(raw: unknown): { commands: SlashCommand[]; errors
       if (!Array.isArray(item.aliases)) fail('aliases', 'type', 'aliases must be an array of strings')
       else {
         for (const a of item.aliases as unknown[]) {
-          if (typeof a !== 'string' || !NAME_RE.test(a)) fail('aliases', 'pattern', `alias "${String(a)}" must match ${String(NAME_RE)}`)
+          if (typeof a !== 'string') fail('aliases', 'type', 'aliases must be an array of strings')
+          else if (!NAME_RE.test(a)) fail('aliases', 'pattern', `alias "${a}" must match ${String(NAME_RE)}`)
           else aliases.push(a)
         }
       }
@@ -77,14 +81,16 @@ export function validateConfig(raw: unknown): { commands: SlashCommand[]; errors
     if (!nonEmpty(item.description)) fail('description', 'required', 'description is required')
     if (item.type !== 'prompt' && item.type !== 'exec' && item.type !== 'alias') fail('type', 'enum', 'type must be "prompt", "exec" or "alias"')
     else if (item.type === 'prompt' && !nonEmpty(item.prompt)) fail('prompt', 'required', 'prompt is required for prompt commands')
-    else if (item.type === 'exec' && !nonEmpty(item.command)) fail('command', 'required', 'command is required for exec commands')
-    else if (item.type === 'alias') {
-      const m = typeof item.target === 'string' ? TARGET_RE.exec(item.target.trim()) : null
+    else if (item.type === 'exec') {
+      if (!nonEmpty(item.command)) fail('command', 'required', 'command is required for exec commands')
+      else if (item.command.includes('\0')) fail('command', 'pattern', 'command must not contain a NUL character')
+    } else if (item.type === 'alias') {
+      const target = typeof item.target === 'string' ? parseSlashLine(normalizeTarget(item.target)) : undefined
       if (!nonEmpty(item.target)) fail('target', 'required', 'target is required for alias commands')
-      else if (m === null) fail('target', 'pattern', `target "${String(item.target)}" must be a slash command like /compact`)
-      else if (own.includes(m[1]!)) fail('target', 'duplicate', `alias /${m[1]} cannot target itself`)
+      else if (!target) fail('target', 'pattern', 'target must be a slash command like /compact')
+      else if (own.includes(target.name)) fail('target', 'duplicate', `alias /${target.name} cannot target itself`)
     }
-    if (item.cwd !== undefined && !(typeof item.cwd === 'string' && (item.cwd === 'workspace' || item.cwd.startsWith('/')))) {
+    if (item.cwd !== undefined && !(typeof item.cwd === 'string' && !item.cwd.includes('\0') && (item.cwd === 'workspace' || item.cwd.startsWith('/')))) {
       fail('cwd', 'enum', 'cwd must be "workspace" or an absolute path')
     }
     if (item.passEnv !== undefined
@@ -104,7 +110,7 @@ export function validateConfig(raw: unknown): { commands: SlashCommand[]; errors
       name: item.name as string,
       aliases,
       description: (item.description as string).trim(),
-      type: item.type as 'prompt' | 'exec',
+      type: item.type as SlashCommand['type'],
     }
     if (cmd.type === 'prompt') cmd.prompt = item.prompt as string
     else if (cmd.type === 'alias') cmd.target = normalizeTarget(item.target as string)

@@ -11,7 +11,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import {
-  commandStatus, composeAlias, composePrompt, execArgs, execOutput, expandNames, formatExecResult, redactSecrets, scrubEnv, secretValues, validateConfig,
+  commandStatus, composeAlias, composePrompt, execArgs, execOutput, expandNames, formatExecResult, parseSlashLine, redactSecrets, scrubEnv, secretValues, validateConfig,
   type CommandSource, type CommandStatus, type ExecOutcome, type FieldError, type SlashCommand,
 } from './core.ts'
 import { execFailureExit, isCommandConflict, snapshotOf, SnapshotStore, type CommandSnapshot } from './host.ts'
@@ -129,10 +129,10 @@ function makeHandler(ctx: Context, commands: CommandsFace, cmd: SlashCommand): (
       const depth = (inv[ALIAS_DEPTH] ?? 0) + 1
       if (depth > MAX_ALIAS_DEPTH) return { kind: 'error', text: `/${cmd.name}: alias chain too deep` }
       const line = composeAlias(cmd.target!, inv.rawInput)
-      const m = /^\/([a-z][a-z0-9_-]*)/.exec(line)
-      const target = m === null ? undefined : commands.find(inv.agent, m[1]!)
-      if (target === undefined) return { kind: 'error', text: `${line.split(/\s/)[0]}: unknown command` }
-      return target.handler({ ...inv, rawInput: line.slice(m![0].length), [ALIAS_DEPTH]: depth })
+      const parsed = parseSlashLine(line)
+      const target = parsed && commands.find(inv.agent, parsed.name)
+      if (!parsed || !target) return { kind: 'error', text: `/${parsed?.name ?? cmd.name}: unknown command` }
+      return target.handler({ ...inv, rawInput: parsed.rawInput, [ALIAS_DEPTH]: depth })
     }
   }
   if (cmd.type === 'prompt') {
@@ -143,6 +143,7 @@ function makeHandler(ctx: Context, commands: CommandsFace, cmd: SlashCommand): (
     }
   }
   return async (inv) => {
+    if (inv.rawInput.includes('\0')) return { kind: 'error', text: `/${cmd.name}: shell arguments contain a null character` }
     let cwd: string
     try {
       cwd = cmd.cwd === undefined || cmd.cwd === 'workspace' ? await workspaceOf(ctx, inv.agent, inv.signal) : cmd.cwd
