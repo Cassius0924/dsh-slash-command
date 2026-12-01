@@ -418,6 +418,24 @@ test('exec exposes head and tail, exit failure, cwd, timing and truncation snaps
   assert.ok(snapshot.exec.omittedBytes > 0)
 })
 
+test('shell output redacts a protected value split between stdout and stderr', async t => {
+  const key = 'DSC_EXAMPLE_PASSWORD'
+  const sample = ['example', 'test', 'value'].join('-')
+  const prior = process.env[key]
+  process.env[key] = sample
+  t.after(() => { if (prior === undefined) delete process.env[key]; else process.env[key] = prior })
+  const f = await fixture(t, [{
+    name: 'render', description: 'render', type: 'exec', passEnv: [key],
+    command: 'printf "%s" "${DSC_EXAMPLE_PASSWORD:0:7}"; printf "%s" "${DSC_EXAMPLE_PASSWORD:7}" >&2',
+  }])
+  const agent = f.agent()
+  await f.read()
+  const result = await f.registered.get('render').handler({ agent, rawInput: '', signal: new AbortController().signal })
+  assert.equal(result.kind, 'success')
+  assert.ok(!result.text.includes(sample))
+  assert.match(result.text, /^\*\*\*\n/)
+})
+
 test('real exec output-limit and timeout remain distinct failure outcomes', async t => {
   const f = await fixture(t, [
     { name: 'overflow', description: 'overflow', type: 'exec', command: "head -c 5000000 /dev/zero | tr '\\0' x" },

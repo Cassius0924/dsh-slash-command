@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { test } from 'node:test'
 import {
   clipOutput, commandStatus, composeAlias, composePrompt, execArgs, expandNames, formatExecResult, redactSecrets, scrubEnv, secretValues, validateConfig, OUTPUT_LIMIT,
@@ -172,6 +173,13 @@ test('redaction: known values and common secret formats are masked, ordinary tex
   assert.match(out, /main 3f2a1b9 fix: keyboard layout; token count 42/)
 })
 
+test('redaction masks quoted credentials with spaces and escaped quotes', () => {
+  const output = JSON.stringify({ authorization: 'Bearer example phrase', password: 'example "quoted" phrase', title: 'ordinary phrase' })
+  const masked = JSON.parse(redactSecrets(output))
+  assert.ok(masked.authorization === '***' && masked.password === '***')
+  assert.equal(masked.title, 'ordinary phrase')
+})
+
 test('UTF-8 head/tail clipping retains final diagnostics within its full byte budget', () => {
   const text = `START ${'🌕界'.repeat(20000)} END`
   const clipped = clipOutput(text)
@@ -210,6 +218,15 @@ test('redaction handles a multi-megabyte unbroken output token', { timeout: 2000
   const text = 'x'.repeat(4 * 1024 * 1024)
   assert.equal(redactSecrets(text), text)
   assert.equal(redactSecrets('DB_PASSWORD=hunter22'), 'DB_PASSWORD=***')
+})
+
+test('redaction handles large dot-delimited output within the command response budget', () => {
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { redactSecrets } from './lib/core.js';
+    const text = 'cache.item.'.repeat(30_000);
+    assert.ok(redactSecrets(text) === text);
+  `], { timeout: 2500 })
 })
 
 test('passEnv: validated as env var names', () => {

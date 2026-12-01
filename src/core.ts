@@ -185,7 +185,8 @@ export function secretValues(env: NodeJS.ProcessEnv): string[] {
 }
 
 const MASK = '***'
-const SECRET_NAME = '[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d|credential|private[_-]?key)[A-Za-z0-9_.-]*'
+const SECRET_NAME = 'api[_-]?key|secret|token|passw(?:or)?d|credential|private[_-]?key'
+const secretAssignment = (field: string): string => String.raw`(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]*(?:${field})[A-Za-z0-9_.-]*["']?\s*[:=]\s*)`
 const REDACTIONS: [RegExp, string][] = [
   // 私钥块
   [/-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----/g, `-----BEGIN PRIVATE KEY-----${MASK}-----END PRIVATE KEY-----`],
@@ -196,9 +197,9 @@ const REDACTIONS: [RegExp, string][] = [
   // JWT
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]+)?/g, MASK],
   // URL 里的账号密码
-  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, `$1${MASK}@`],
-  // NAME=value / NAME: value / "name": "value"，name 像密钥
-  [new RegExp(`(?<![A-Za-z0-9_.-])(["']?${SECRET_NAME}["']?\\s*[:=]\\s*)(["']?)[^\\s"',]{4,}\\2`, 'gi'), `$1$2${MASK}$2`],
+  [/:\/\/[^\s/:@]+:[^\s/@]+@/g, `://${MASK}@`],
+  [new RegExp(String.raw`${secretAssignment(`${SECRET_NAME}|authorization`)}(["'])(?:\\[^\r\n]|(?!\2)[^\\\r\n])*\2`, 'gi'), `$1$2${MASK}$2`],
+  [new RegExp(String.raw`${secretAssignment(SECRET_NAME)}[^\s"',]{4,}`, 'gi'), `$1${MASK}`],
 ]
 
 /** 遮蔽输出中的密钥：先按已知密钥值精确替换，再按常见格式兜底。 */

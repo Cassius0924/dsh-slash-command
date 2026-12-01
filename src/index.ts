@@ -174,7 +174,10 @@ function makeHandler(ctx: Context, commands: CommandsFace, cmd: SlashCommand): (
     const outcome = await runExec(cmd, inv.rawInput, cwd, inv.signal)
     // 结果会写进会话记录，先遮蔽再显示
     const known = secretValues(process.env)
-    const clean = { ...outcome, cwd: redactSecrets(cwd, known), stdout: redactSecrets(outcome.stdout, known), stderr: redactSecrets(outcome.stderr, known) }
+    const stdout = redactSecrets(outcome.stdout, known)
+    const stderr = redactSecrets(outcome.stderr, known)
+    const combined = stdout && stderr ? redactSecrets(stdout + stderr, known) : stdout || stderr
+    const clean = { ...outcome, cwd: redactSecrets(cwd, known), stdout: combined, stderr: '' }
     const output = execOutput(clean)
     if (inv.snapshot) inv.snapshot.exec = {
       cwd: clean.cwd, elapsedMs: outcome.elapsedMs!, exit: outcome.exit,
