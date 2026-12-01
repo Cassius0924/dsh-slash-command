@@ -369,6 +369,25 @@ test('snapshots persist old command identity after edits and detect ambiguous pa
   assert.equal((await (await f.request('snapshot?commandId=shared-id&sessionId=one')).json()).snapshot.name, 'first')
 })
 
+test('snapshot reads distinguish invalid identities from a corrupt record', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await f.read()
+  await f.registered.get('old').handler({ agent, commandId: 'sample', rawInput: '', signal: new AbortController().signal })
+  const root = join(f.dir, 'slash-command-snapshots')
+  const directory = join(root, (await readdir(root))[0])
+  const file = join(directory, (await readdir(directory))[0])
+  const snapshot = JSON.parse(await readFile(file, 'utf8'))
+  await writeFile(file, 'ambiguous commandId')
+  const corrupt = await f.request('snapshot?commandId=sample')
+  assert.equal(corrupt.status, 500)
+  assert.equal((await corrupt.json()).error, 'Invalid snapshot record')
+  assert.equal((await f.request(`snapshot?commandId=${'x'.repeat(513)}`)).status, 400)
+  assert.equal((await f.request('snapshot?commandId=sample&sessionId=')).status, 400)
+  await writeFile(file, JSON.stringify({ ...snapshot, sessionId: 'other' }))
+  assert.equal((await f.request('snapshot?commandId=sample')).status, 500)
+})
+
 test('snapshot storage failure does not change command execution or require invented lifecycle ids', async t => {
   const f = await fixture(t, [command('prompt')])
   await f.read()
@@ -740,6 +759,24 @@ test('an in-flight workspace command cannot reuse a later activation of the same
     assert.equal((await enable()).status, 200)
   } finally { blocked.resolve(f.dir) }
   assert.equal((await pending).kind, 'error')
+})
+
+test('enabling an already approved workspace leaves in-flight commands current', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await writeProject(f.dir)
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  const enable = () => f.request('project/enable', { sessionId: 'session-1', revision: config.revision })
+  assert.equal((await enable()).status, 200)
+  const blocked = deferred()
+  const ensure = f.ctx.workingDirectory.ensure
+  f.ctx.workingDirectory.ensure = () => blocked.promise
+  const handler = f.ctx.commands.find(agent, 'local').handler
+  const pending = handler({ agent, rawInput: '', signal: new AbortController().signal })
+  f.ctx.workingDirectory.ensure = ensure
+  try { assert.equal((await enable()).status, 200) } finally { blocked.resolve(f.dir) }
+  assert.equal((await pending).kind, 'success')
+  assert.equal(f.ctx.commands.find(agent, 'local').handler, handler)
 })
 
 test('host registry changes invalidate workspace handlers before queued cleanup', async t => {

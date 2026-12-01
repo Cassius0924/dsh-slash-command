@@ -13,7 +13,7 @@ import {
   commandStatus, composeAlias, composePrompt, execOutput, expandNames, formatExecResult, parseSlashLine, redactSecrets, secretValues, validateConfig,
   type CommandSource, type CommandStatus, type FieldError, type SlashCommand,
 } from './core.ts'
-import { isCommandConflict, runExec, snapshotOf, SnapshotStore, type CommandSnapshot } from './host.ts'
+import { isCommandConflict, runExec, snapshotOf, SnapshotReadError, SnapshotStore, type CommandSnapshot } from './host.ts'
 
 export const name = 'dsh-slash-command'
 export const inject = ['commands', 'connection', 'workingDirectory', 'agents']
@@ -437,7 +437,10 @@ export function apply(ctx: Context): void {
       try {
         const snapshot = await snapshots.read(params.get('sessionId') ?? undefined, commandId)
         return snapshot ? json(200, { ok: true, snapshot }) : json(404, { ok: false })
-      } catch (e) { return json(String(e).includes('ambiguous commandId') ? 409 : 500, { ok: false, error: String(e) }) }
+      } catch (e) {
+        if (e instanceof SnapshotReadError) return json(e.status, { ok: false, error: e.message })
+        return json(500, { ok: false, error: 'Cannot read command snapshot' })
+      }
     },
   })
   connection.fetch.register({
@@ -468,6 +471,10 @@ export function apply(ctx: Context): void {
           if (raw.revision !== config.revision) return json(409, { ok: false, error: 'Workspace configuration changed; read before enabling' })
           if (config.errors.length) return json(400, { ok: false, errors: config.errors })
           if (!config.exists) return json(404, { ok: false, error: 'Workspace configuration does not exist' })
+          const currentState = projects.get(agent)
+          if (currentState && !currentState.stale && currentState.registryVersion === registryVersion) {
+            return json(200, { ok: true, ...viewProject(config, currentState) })
+          }
           await disableProject(agent)
           const registeringVersion = registryVersion
           const statuses: CommandStatus[] = []

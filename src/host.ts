@@ -116,12 +116,16 @@ export function snapshotOf(cmd: SlashCommand, entryName: string, source: Command
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex')
 const identity = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512
 
+export class SnapshotReadError extends Error {
+  constructor(message: string, readonly status: 400 | 409 | 500) { super(message) }
+}
+
 /** 插件 sidecar，使用真实宿主 pairing id；不依赖 command/run 可扩展字段。 */
 export class SnapshotStore {
   constructor(private readonly directory: string) {}
 
   private path(sessionId: string, commandId: string): string {
-    if (!identity(sessionId) || !identity(commandId)) throw new Error('invalid snapshot identity')
+    if (!identity(sessionId) || !identity(commandId)) throw new SnapshotReadError('Invalid snapshot identity', 400)
     return join(this.directory, hash(commandId), `${hash(sessionId)}.json`)
   }
 
@@ -136,15 +140,15 @@ export class SnapshotStore {
   }
 
   async read(sessionId: string | undefined, commandId: string): Promise<CommandSnapshot | undefined> {
+    let file: string
     let text: string
     try {
-      let file: string
       if (sessionId === undefined) {
-        if (!identity(commandId)) throw new Error('invalid snapshot identity')
+        if (!identity(commandId)) throw new SnapshotReadError('Invalid snapshot identity', 400)
         const directory = join(this.directory, hash(commandId))
         const candidates = (await readdir(directory)).filter(n => /^[a-f0-9]{64}\.json$/.test(n))
         if (candidates.length === 0) return undefined
-        if (candidates.length > 1) throw new Error('ambiguous commandId; supply sessionId')
+        if (candidates.length > 1) throw new SnapshotReadError('Ambiguous commandId; supply sessionId', 409)
         file = join(directory, candidates[0]!)
       } else file = this.path(sessionId, commandId)
       text = await readFile(file, 'utf8')
@@ -152,8 +156,10 @@ export class SnapshotStore {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined
       throw e
     }
-    const snapshot = JSON.parse(text) as CommandSnapshot
-    if (snapshot.version !== 1 || (sessionId !== undefined && snapshot.sessionId !== sessionId) || snapshot.commandId !== commandId) throw new Error('invalid snapshot record')
+    let snapshot: CommandSnapshot | null
+    try { snapshot = JSON.parse(text) as CommandSnapshot } catch { snapshot = null }
+    if (snapshot?.version !== 1 || snapshot.commandId !== commandId || !identity(snapshot.sessionId)
+      || file !== this.path(snapshot.sessionId, commandId)) throw new SnapshotReadError('Invalid snapshot record', 500)
     return snapshot
   }
 }
