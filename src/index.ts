@@ -4,8 +4,8 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { constants, watch } from 'node:fs'
-import { mkdir, open, readFile, rename, writeFile, unlink, stat } from 'node:fs/promises'
+import { constants, watch, type BigIntStats } from 'node:fs'
+import { mkdir, open, realpath, rename, writeFile, unlink, stat } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -34,7 +34,9 @@ interface AgentFace {
 }
 interface WorkspaceApproval {
   cwd: string
+  directoryId: string
   isCurrent: () => boolean
+  invalidate: () => void
   changed: Result
 }
 interface Invocation {
@@ -76,6 +78,20 @@ const json = (status: number, body: unknown): Response =>
 function parseConfig(text: string): unknown {
   try { return JSON.parse(text) } catch { throw new Error('Invalid JSON in slash command configuration') }
 }
+
+async function openConfigFile(path: string) {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) throw new Error('slash command config must be a regular file')
+    return { handle, size: info.size }
+  } catch (e) {
+    await handle.close()
+    throw e
+  }
+}
+
+const directoryId = ({ dev, ino }: BigIntStats): string => `${dev}:${ino}`
 
 function matchesOrigin(request: Request, origin: string): boolean {
   const url = new URL(request.url)
@@ -138,14 +154,19 @@ function makeHandler(ctx: Context, commands: CommandsFace, cmd: SlashCommand): (
   }
   return async (inv) => {
     if (inv.rawInput.includes('\0')) return { kind: 'error', text: `/${cmd.name}: shell arguments contain a null character` }
+    const workspace = cmd.cwd === undefined || cmd.cwd === 'workspace'
     let cwd: string
     try {
-      cwd = cmd.cwd === undefined || cmd.cwd === 'workspace'
-        ? inv.workspace?.cwd ?? await workspaceOf(ctx, inv.agent, inv.signal)
-        : cmd.cwd
-      if (!(await stat(cwd)).isDirectory()) throw new Error(`${cwd}: not a directory`)
+      cwd = workspace ? inv.workspace?.cwd ?? await workspaceOf(ctx, inv.agent, inv.signal) : cmd.cwd!
+      const info = await stat(cwd, { bigint: true })
       inv.signal.throwIfAborted()
+      if (workspace && inv.workspace && directoryId(info) !== inv.workspace.directoryId) {
+        inv.workspace.invalidate()
+        return inv.workspace.changed
+      }
+      if (!info.isDirectory()) throw new Error(`${cwd}: not a directory`)
     } catch (e) {
+      if (workspace && inv.workspace && !inv.signal.aborted) inv.workspace.invalidate()
       return { kind: 'error', text: `/${cmd.name}: working directory: ${redactSecrets(String(e), secretValues(process.env))}` }
     }
     if (inv.workspace && !inv.workspace.isCurrent()) return inv.workspace.changed
@@ -216,10 +237,12 @@ export function apply(ctx: Context): void {
   }
   const revision = (text: string): string => createHash('sha256').update(text).digest('hex')
   const readText = async (): Promise<string> => {
-    try { return await readFile(file, 'utf8') } catch (e) {
+    let opened
+    try { opened = await openConfigFile(file) } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return '{"commands":[]}'
       throw e
     }
+    try { return await opened.handle.readFile('utf8') } finally { await opened.handle.close() }
   }
   const unregisterAll = (): void => {
     for (const d of disposers) d()
@@ -304,6 +327,7 @@ export function apply(ctx: Context): void {
 
   interface ProjectConfig {
     cwd: string
+    directoryId: string
     path: string
     revision: string
     commands: SlashCommand[]
@@ -326,22 +350,22 @@ export function apply(ctx: Context): void {
     if (!agent?.ctx) throw new Error('Live session with scoped commands is required')
     return agent
   }
-  const projectConfig = async (agent: AgentFace, signal: AbortSignal): Promise<ProjectConfig> => {
-    const cwd = await workspaceOf(ctx, agent, signal)
+  const readProjectConfig = async (agent: AgentFace, signal: AbortSignal): Promise<ProjectConfig> => {
+    const cwd = await realpath(await workspaceOf(ctx, agent, signal))
+    const id = directoryId(await stat(cwd, { bigint: true }))
     const path = join(cwd, '.dsh', 'slash-commands.json')
-    const digest = createHash('sha256').update(cwd).update('\0')
-    let handle
+    const digest = createHash('sha256').update(cwd).update('\0').update(id).update('\0')
+    let opened
     try {
-      handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
+      opened = await openConfigFile(path)
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { cwd, path, revision: digest.digest('hex'), commands: [], errors: [], exists: false }
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { cwd, directoryId: id, path, revision: digest.digest('hex'), commands: [], errors: [], exists: false }
       throw e
     }
+    const { handle, size } = opened
     let data: Buffer
     try {
-      const info = await handle.stat()
-      if (!info.isFile()) throw new Error('workspace config must be a regular file')
-      if (info.size > MAX_BODY) throw new Error('workspace config is too large')
+      if (size > MAX_BODY) throw new Error('workspace config is too large')
       const chunks: Buffer[] = []
       let length = 0
       // Limit the descriptor read as well: the file may grow after stat.
@@ -353,8 +377,20 @@ export function apply(ctx: Context): void {
       data = Buffer.concat(chunks, length)
     } finally { await handle.close() }
     const rev = digest.update(data).digest('hex')
-    try { return { cwd, path, revision: rev, ...validateConfig(parseConfig(data.toString('utf8'))), exists: true } } catch (e) {
-      return { cwd, path, revision: rev, commands: [], errors: [{ code: 'type', message: String(e) }], exists: true }
+    try { return { cwd, directoryId: id, path, revision: rev, ...validateConfig(parseConfig(data.toString('utf8'))), exists: true } } catch (e) {
+      return { cwd, directoryId: id, path, revision: rev, commands: [], errors: [{ code: 'type', message: String(e) }], exists: true }
+    }
+  }
+  const projectConfig = async (agent: AgentFace, signal: AbortSignal): Promise<ProjectConfig> => {
+    const approval = projects.get(agent)
+    try {
+      const config = await readProjectConfig(agent, signal)
+      signal.throwIfAborted()
+      if (approval && config.revision !== approval.revision) approval.stale = true
+      return config
+    } catch (e) {
+      if (approval && !signal.aborted) approval.stale = true
+      throw e
     }
   }
   const disableProject = async (agent: AgentFace): Promise<void> => {
@@ -377,14 +413,14 @@ export function apply(ctx: Context): void {
   if (typeof on === 'function') on.call(ctx, 'agent/disposed', ({ agent }) => {
     void serial(async () => { await disableProject(agent) })
   })
-  const viewProject = (config: ProjectConfig, state?: ProjectState, stale = false): Record<string, unknown> => ({
+  const viewProject = ({ directoryId: _directoryId, ...config }: ProjectConfig, state?: ProjectState, stale = false): Record<string, unknown> => ({
     ...config, enabled: state !== undefined, needsReload: stale, precedence: 'host/global > workspace',
     commandStatuses: state?.commandStatuses ?? config.commands.map(c => commandStatus(c, [], [], 'workspace')),
   })
   const projectView = async (agent: AgentFace, signal: AbortSignal): Promise<Record<string, unknown>> => {
     const config = await projectConfig(agent, signal)
     const state = projects.get(agent)
-    const stale = !!state && (state.stale || state.revision !== config.revision || state.registryVersion !== registryVersion)
+    const stale = !!state && (state.stale || state.registryVersion !== registryVersion)
     if (stale) await disableProject(agent)
     return viewProject(config, stale ? undefined : state, stale)
   }
@@ -452,13 +488,13 @@ export function apply(ctx: Context): void {
                     registrations.push(registry.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler: async inv => {
                       const approved = state
                       if (!approved || !isCurrent()) return changed
-                      const current = await projectConfig(inv.agent, inv.signal)
-                      if (!isCurrent()) return changed
-                      if (current.revision !== config.revision) {
-                        approved.stale = true
+                      try { await projectConfig(inv.agent, inv.signal) } catch {
+                        inv.signal.throwIfAborted()
                         return changed
                       }
-                      return handler({ ...inv, workspace: { cwd: config.cwd, isCurrent, changed } })
+                      if (!isCurrent()) return changed
+                      const invalidate = (): void => { approved.stale = true }
+                      return handler({ ...inv, workspace: { cwd: config.cwd, directoryId: config.directoryId, isCurrent, invalidate, changed } })
                     } }))
                     activeNames.push(n)
                   } catch (e) { if (isCommandConflict(e, n)) occupied.push(n); else throw e }

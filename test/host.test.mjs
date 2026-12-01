@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { build } from 'esbuild'
 import { execFileSync } from 'node:child_process'
-import { readdirSync, unlinkSync, writeFileSync } from 'node:fs'
-import { mkdtemp, mkdir, readFile, writeFile, readdir, rm, stat } from 'node:fs/promises'
+import { constants, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdtemp, mkdir, open, readFile, rename, writeFile, readdir, rm, stat, symlink } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -177,6 +177,23 @@ test('external file edits invalidate the client revision', async t => {
   await writeFile(f.file, JSON.stringify({ commands: [command('external')] }))
   assert.equal((await f.save([], revision)).status, 409)
   assert.equal((await f.read()).commands[0].name, 'external')
+})
+
+test('a non-regular global config cannot block config requests', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t)
+  await f.read()
+  await rm(f.file)
+  execFileSync('mkfifo', [f.file])
+  const fifo = await open(f.file, constants.O_RDWR | constants.O_NONBLOCK)
+  const pending = f.read()
+  try {
+    const loaded = await Promise.race([pending, delay(500)])
+    assert.match(loaded?.errors[0].message ?? '', /regular file/)
+  } finally {
+    f.dispose()
+    await fifo.close()
+    await pending
+  }
 })
 
 test('a failed disk commit never runs staged commands or disables enabled projects', async t => {
@@ -604,6 +621,24 @@ test('restoring an edited project file still requires approval once a change was
   assert.equal((await (await f.request('project?sessionId=session-1')).json()).enabled, false)
 })
 
+test('a project config that becomes unreadable requires approval after it is restored', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await writeProject(f.dir)
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  await f.request('project/enable', { sessionId: 'session-1', revision: config.revision })
+  const handler = f.ctx.commands.find(agent, 'local').handler
+  const inv = { agent, rawInput: '', signal: new AbortController().signal }
+  const file = join(f.dir, '.dsh', 'slash-commands.json')
+  await rm(file)
+  await mkdir(file)
+  const result = await handler(inv).catch(() => undefined)
+  await rm(file, { recursive: true })
+  await writeProject(f.dir)
+  assert.equal((await handler(inv)).kind, 'error')
+  assert.equal(result?.kind, 'error')
+})
+
 test('workspace approval is bound to the inspected directory even for identical files', async t => {
   const f = await fixture(t)
   const agent = f.agent()
@@ -614,6 +649,42 @@ test('workspace approval is bound to the inspected directory even for identical 
   const response = await f.request('project/enable', { sessionId: 'session-1', revision: inspected.revision })
   assert.equal(response.status, 409)
   assert.equal(f.ctx.commands.find(agent, 'local'), undefined)
+})
+
+test('workspace approval detects a replaced directory at the same path', async t => {
+  const f = await fixture(t)
+  const cwd = join(f.dir, 'project')
+  const agent = f.agent('session-1', cwd)
+  await writeProject(cwd)
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  await f.request('project/enable', { sessionId: 'session-1', revision: config.revision })
+  const handler = f.ctx.commands.find(agent, 'local').handler
+  await rename(cwd, join(f.dir, 'previous'))
+  await writeProject(cwd)
+  assert.equal((await handler({ agent, rawInput: '', signal: new AbortController().signal })).kind, 'error')
+})
+
+test('workspace approval tracks the resolved target of a directory symlink', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t)
+  const first = join(f.dir, 'one')
+  const second = join(f.dir, 'two')
+  const workspace = join(f.dir, 'workspace')
+  const agent = f.agent('session-1', workspace)
+  const commands = [{ name: 'local', description: 'local', type: 'exec', command: 'pwd' }]
+  await Promise.all([writeProject(first, commands), writeProject(second, commands)])
+  await symlink(first, workspace)
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  await rename(workspace, join(f.dir, 'previous'))
+  await symlink(second, workspace)
+  const response = await f.request('project/enable', { sessionId: 'session-1', revision: config.revision })
+  assert.equal(response.status, 409)
+  const current = await (await f.request('project?sessionId=session-1')).json()
+  assert.equal(current.cwd, second)
+  assert.equal((await f.request('project/enable', { sessionId: 'session-1', revision: current.revision })).status, 200)
+  const handler = f.ctx.commands.find(agent, 'local').handler
+  const result = await handler({ agent, rawInput: '', signal: new AbortController().signal })
+  assert.equal(result.kind, 'success')
+  assert.match(result.text, /cwd=.*\/two\n/)
 })
 
 test('workspace shell execution uses the directory whose configuration it checked', async t => {
