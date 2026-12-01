@@ -11,7 +11,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import {
-  commandStatus, composeAlias, composePrompt, execOutput, expandNames, formatExecResult, parseSlashLine, redactSecrets, secretValues, validateConfig,
+  commandStatus, composeAlias, composePrompt, execOutput, expandNames, formatExecResult, parseSlashLine, redactExecOutput, redactSecrets, secretValues, validateConfig,
   type CommandSource, type CommandStatus, type FieldError, type SlashCommand,
 } from './core.ts'
 import { isCommandConflict, openRegularFile, runExec, snapshotOf, SnapshotReadError, SnapshotStore, type CommandSnapshot } from './host.ts'
@@ -140,10 +140,12 @@ function makeHandler(ctx: Context, commands: CommandsFace, cmd: SlashCommand): (
     }
   }
   if (cmd.type === 'prompt') {
-    return (inv) => {
-      steerText(inv.agent, composePrompt(cmd.prompt!, inv.rawInput))
+    return async inv => {
+      const text = composePrompt(cmd.prompt!, inv.rawInput)
+      if (!text.trim()) return { kind: 'error', text: `/${cmd.name}: prompt is empty after expanding arguments` }
+      steerText(inv.agent, text)
       // steer 出的用户消息就是展示，命令本身不再回显
-      return Promise.resolve({ kind: 'success' })
+      return { kind: 'success' }
     }
   }
   return async (inv) => {
@@ -168,10 +170,8 @@ function makeHandler(ctx: Context, commands: CommandsFace, cmd: SlashCommand): (
     const outcome = await runExec(cmd, inv.rawInput, cwd, inv.signal)
     // 结果会写进会话记录，先遮蔽再显示
     const known = secretValues(process.env)
-    const stdout = redactSecrets(outcome.stdout, known)
-    const stderr = redactSecrets(outcome.stderr, known)
-    const combined = stdout && stderr ? redactSecrets(stdout + stderr, known) : stdout || stderr
-    const clean = { ...outcome, cwd: redactSecrets(cwd, known), stdout: combined, stderr: '' }
+    const stdout = redactExecOutput(outcome.stdout, outcome.stderr, known)
+    const clean = { ...outcome, cwd: redactSecrets(cwd, known), stdout, stderr: '' }
     const output = execOutput(clean)
     if (inv.snapshot) inv.snapshot.exec = {
       cwd: clean.cwd, elapsedMs: outcome.elapsedMs!, exit: outcome.exit,
@@ -267,6 +267,7 @@ export function apply(ctx: Context): void {
     const statuses: CommandStatus[] = []
     for (const cmd of next) {
       const names: string[] = []
+      const occupied: string[] = []
       for (const n of expandNames(cmd)) {
         const handler = historyHandler(cmd, n, 'global')
         try {
@@ -284,13 +285,14 @@ export function apply(ctx: Context): void {
           // The host has no public global-name lookup; its registration check is atomic.
           if (isCommandConflict(e, n)) {
             skipped.push(n)
+            occupied.push(n)
             continue
           }
           throw e
         }
       }
       if (names.length) registered.push({ ...cmd, name: names[0]!, aliases: names.slice(1) })
-      statuses.push(commandStatus(cmd, names, skipped))
+      statuses.push(commandStatus(cmd, names, occupied))
     }
     commandStatuses = statuses.map((s, index) => ({ ...s, index }))
     conflicts = skipped
@@ -327,8 +329,10 @@ export function apply(ctx: Context): void {
     }
     return { commit, rollback: replace ? restore : undefined }
   }
-  async function reload(): Promise<void> {
+  async function reload(watchReady?: Promise<void>): Promise<void> {
     return serial(async () => {
+      if (stopped) return
+      if (watchReady) await watchReady
       if (stopped) return
       try {
         const text = await readText()
@@ -587,12 +591,13 @@ export function apply(ctx: Context): void {
       timer = setTimeout(() => { void reload() }, 300)
     }
     let watcher: ReturnType<typeof watch> | undefined
-    void mkdir(dirname(file), { recursive: true }).then(() => {
+    const watchReady = mkdir(dirname(file), { recursive: true }).then(() => {
       if (stopped) return
       watcher = watch(dirname(file), (_event, filename) => { if (filename === basename(file)) trigger() })
       watcher.on('error', e => ctx.logger.warn(`dsh-slash-command: watcher error: ${String(e)}`))
     }).catch(e => ctx.logger.warn(`dsh-slash-command: cannot watch ${file}: ${String(e)}`))
-    void reload()
+    // Take the initial snapshot after watching so edits during startup are observable.
+    void reload(watchReady)
     return () => {
       stopped = true
       clearTimeout(timer)

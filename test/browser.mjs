@@ -96,7 +96,19 @@ try {
   await page.getByText(/已保存 ·/).waitFor()
   assert.deepEqual(commands.map(c => c.description), ['First duplicate'])
   assert.equal(saves, 3)
+
+  commands = [{ name: 'forward', type: 'alias', description: 'Forward', target: '/review\nexample' }]
+  revision = 'alias-separator'
+  await page.evaluate(() => window.remount())
+  await page.getByRole('button', { name: '编辑 /forward', exact: true }).click()
+  const target = page.getByLabel('目标命令', { exact: true })
+  assert.equal(await target.inputValue(), '/review\nexample')
+  await target.fill('/review\nupdated')
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await page.getByText(/已保存 ·/).waitFor()
+  assert.equal(commands[0].target, '/review\nupdated')
+  assert.equal(saves, 4)
   assert.deepEqual(errors, [])
-  console.log('Browser checks passed: draft protection, preview, revision conflict, identity, shortcut, duplicate, draft recovery, mobile overflow, duplicate row deletion, and project disable.')
+  console.log('Browser checks passed: draft protection, preview, revision conflict, identity, shortcut, duplicate, draft recovery, mobile overflow, duplicate row deletion, project disable, and multiline alias editing.')
 } catch (e) { console.error('UI STATE:', await page.locator('body').innerText()); throw e }
 finally { await browser.close(); await new Promise(resolve => server.close(resolve)) }

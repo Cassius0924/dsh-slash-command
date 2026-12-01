@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 // Opt-in: DSH_HOST_CHECKOUT=/opt/deepseek-harness node --test test/host-runtime.mjs
-// Uses the checkout's existing built packages; no services, files or deployments are created.
+// Uses the checkout's built packages and temporary configuration fixtures.
 const checkout = process.env.DSH_HOST_CHECKOUT
 
 test('real host preserves session identity and supports command-injected agent scopes', { skip: !checkout }, async () => {

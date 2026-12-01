@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { build } from 'esbuild'
 import { execFileSync } from 'node:child_process'
-import { constants, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import fs, { constants, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, mkdir, open, readFile, rename, writeFile, readdir, rm, stat, symlink } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -383,6 +384,29 @@ test('invalid hot reload preserves active commands and recovers after correction
   assert.equal((await f.read()).activationError, undefined)
 })
 
+test('startup activates an edit made while the config watcher initializes', async t => {
+  const ready = deferred()
+  const initialize = deferred()
+  const makeDirectory = mkdir
+  t.mock.method(fs.promises, 'mkdir', (path, options) => {
+    if (path !== process.env.DSH_HOME) return makeDirectory(path, options)
+    initialize.resolve()
+    return ready.promise
+  })
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  const f = await fixture(t)
+  await initialize.promise
+  const reading = f.read()
+  try {
+    await Promise.race([reading, delay(150)])
+    await writeFile(f.file, JSON.stringify({ commands: [command('updated')] }))
+  } finally { ready.resolve() }
+  await reading
+  await f.read()
+  assert.deepEqual([...f.registered.keys()], ['updated'])
+})
+
 test('conflict adapter recognizes structured codes and exact current host diagnostics only', () => {
   for (const error of [
     new Error('command "x" is already registered'),
@@ -528,6 +552,20 @@ test('aborted invocation does not steer a prompt', async t => {
   assert.equal(steered, false)
 })
 
+test('an empty expanded prompt does not enqueue a model turn', async t => {
+  const f = await fixture(t, [{ ...command('prompt'), prompt: ' $ARGUMENTS\n' }])
+  const agent = f.agent()
+  const steered = []
+  agent.steer = message => steered.push(message.content[0].text)
+  await f.read()
+  const handler = f.registered.get('prompt').handler
+  const signal = new AbortController().signal
+  assert.equal((await handler({ agent, rawInput: '  ', signal })).kind, 'error')
+  assert.deepEqual(steered, [])
+  assert.equal((await handler({ agent, rawInput: 'sample', signal })).kind, 'success')
+  assert.deepEqual(steered, [' sample\n'])
+})
+
 test('alias execution retains outer snapshot identity and captures underlying exec metadata', async t => {
   const f = await fixture(t, [
     { name: 'shell', description: 'shell', type: 'exec', command: 'printf ok' },
@@ -562,16 +600,20 @@ test('shell output redacts a protected value split between stdout and stderr', a
   const prior = process.env[key]
   process.env[key] = sample
   t.after(() => { if (prior === undefined) delete process.env[key]; else process.env[key] = prior })
-  const f = await fixture(t, [{
-    name: 'render', description: 'render', type: 'exec', passEnv: [key],
-    command: 'printf "%s" "${DSC_EXAMPLE_PASSWORD:0:7}"; printf "%s" "${DSC_EXAMPLE_PASSWORD:7}" >&2',
-  }])
+  const printSplitAt = offset => `printf "%s" "\${DSC_EXAMPLE_PASSWORD:0:${offset}}"; printf "%s" "\${DSC_EXAMPLE_PASSWORD:${offset}}" >&2`
+  const f = await fixture(t, [
+    { name: 'render', description: 'render', type: 'exec', passEnv: [key], command: printSplitAt(7) },
+    { name: 'vendor', description: 'vendor', type: 'exec', passEnv: [key], command: printSplitAt(18) },
+  ])
   const agent = f.agent()
   await f.read()
   const result = await f.registered.get('render').handler({ agent, rawInput: '', signal: new AbortController().signal })
   assert.equal(result.kind, 'success')
   assert.ok(!result.text.includes(sample))
   assert.match(result.text, /^\*\*\*\n/)
+  process.env[key] = ['ghp_', 'a'.repeat(14), '#sample-tail'].join('')
+  const vendor = await f.registered.get('vendor').handler({ agent, rawInput: '', signal: new AbortController().signal })
+  assert.equal(vendor.text.split('\n')[0] === '***', true)
 })
 
 test('real exec output-limit and timeout remain distinct failure outcomes', async t => {

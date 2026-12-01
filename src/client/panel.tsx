@@ -214,7 +214,7 @@ function Editor({ t, draft, errors, busy, blocked, onChange, onCancel, onSave }:
     </div>
   }
   const text = (key: keyof Draft, placeholder?: string) => (p: { id: string }) => <input {...p} className="dsc-input" value={draft[key]} placeholder={placeholder} spellCheck={false} autoComplete="off" onChange={e => onChange({ [key]: e.target.value })} />
-  const area = (key: 'prompt' | 'command', rows: number) => (p: { id: string }) => <textarea {...p} className="dsc-input dsc-area dsc-mono" rows={rows} value={draft[key]} spellCheck={false} onChange={e => onChange({ [key]: e.target.value })} />
+  const area = (key: 'prompt' | 'command' | 'target', rows: number, placeholder?: string) => (p: { id: string }) => <textarea {...p} className="dsc-input dsc-area dsc-mono" rows={rows} value={draft[key]} placeholder={placeholder} spellCheck={false} onChange={e => onChange({ [key]: e.target.value })} />
   return <form className="dsc-editor" aria-busy={busy} onSubmit={e => { e.preventDefault(); if (!busy && !blocked) onSave() }}>
     <fieldset className="dsc-fieldset" disabled={busy}><legend className="dsc-sr">{t('editorLegend')}</legend>
       <div className="dsc-segmented" role="group" aria-label={t('field.type')} style={{ '--dsc-index': TYPES.indexOf(draft.type), '--dsc-count': TYPES.length } as CSSProperties}>
@@ -224,7 +224,7 @@ function Editor({ t, draft, errors, busy, blocked, onChange, onCancel, onSave }:
       <div className="dsc-grid">{field('name', p => <span className="dsc-affix"><span aria-hidden="true">/</span><input {...p} className="dsc-bare dsc-mono" value={draft.name} autoFocus autoComplete="off" spellCheck={false} onChange={e => onChange({ name: e.target.value })} /></span>)}{field('aliases', text('aliases', 'rv, r'))}</div>
       {field('description', text('description'))}
       {draft.type === 'prompt' && field('prompt', area('prompt', 5), 'tip.prompt')}
-      {draft.type === 'alias' && field('target', text('target', '/compact'), 'tip.target')}
+      {draft.type === 'alias' && field('target', area('target', 2, '/compact'), 'tip.target')}
       {draft.type === 'exec' && <>
         {field('command', area('command', 4), 'tip.command')}
         <details open={advanced} onToggle={e => setAdvanced(e.currentTarget.open)} className="dsc-details"><summary>{t('advanced')}</summary><div className="dsc-detail-body">

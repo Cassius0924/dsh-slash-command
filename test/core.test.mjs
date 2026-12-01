@@ -250,6 +250,32 @@ test('redaction handles long field names containing repeated credential words', 
   `], { timeout: 2500 })
 })
 
+test('redaction handles a long hyphenated word with repeated encoded prefixes', () => {
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { redactSecrets } from './lib/core.js';
+    const part = 'eyJ' + 'abcdefghij';
+    const text = (part + '-').repeat(30_000);
+    assert.ok(redactSecrets(text) === text);
+    assert.equal(redactSecrets('prefix-' + part + '.sample.end'), 'prefix-***');
+  `], { timeout: 2500 })
+})
+
+test('validation and status generation handle large alias lists within the save limit', () => {
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { validateConfig, commandStatus } from './lib/core.js';
+    const aliases = Array.from({ length: 60_000 }, (_, i) => 'alias' + i.toString(36));
+    const cmd = { name: 'many', description: 'example', type: 'prompt', prompt: 'sample', aliases };
+    assert.ok(Buffer.byteLength(JSON.stringify({ commands: [cmd] })) < 2 ** 20);
+    assert.equal(validateConfig({ commands: [cmd] }).errors.length, 0);
+    const status = commandStatus(cmd, [cmd.name, ...aliases.slice(0, -1)], [aliases.at(-1)]);
+    assert.equal(status.status, 'partial');
+    assert.equal(status.activeNames.length, aliases.length);
+    assert.deepEqual(status.entries.at(-1), { name: aliases.at(-1), configured: true, active: false, conflict: true });
+  `], { timeout: 2500 })
+})
+
 test('passEnv: validated as env var names', () => {
   const base = { name: 'x', description: 'd', type: 'exec', command: 'gh pr list' }
   assert.deepEqual(validateConfig({ commands: [{ ...base, passEnv: ['GH_TOKEN'] }] }).commands[0].passEnv, ['GH_TOKEN'])

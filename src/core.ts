@@ -75,9 +75,11 @@ export function validateConfig(raw: unknown): { commands: SlashCommand[]; errors
       }
     }
     const own = [...names, ...aliases]
-    own.forEach((n, i) => {
-      if (seen.has(n) || own.indexOf(n) !== i) fail(n === item.name ? 'name' : 'aliases', 'duplicate', `"${n}" is already used`)
-    })
+    const local = new Set<string>()
+    for (const n of own) {
+      if (seen.has(n) || local.has(n)) fail(n === item.name ? 'name' : 'aliases', 'duplicate', `"${n}" is already used`)
+      local.add(n)
+    }
     if (!nonEmpty(item.description)) fail('description', 'required', 'description is required')
     if (item.type !== 'prompt' && item.type !== 'exec' && item.type !== 'alias') fail('type', 'enum', 'type must be "prompt", "exec" or "alias"')
     else if (item.type === 'prompt' && !nonEmpty(item.prompt)) fail('prompt', 'required', 'prompt is required for prompt commands')
@@ -105,7 +107,7 @@ export function validateConfig(raw: unknown): { commands: SlashCommand[]; errors
       errors.push(...bad)
       return
     }
-    for (const n of own) seen.add(n)
+    for (const n of local) seen.add(n)
     const cmd: SlashCommand = {
       name: item.name as string,
       aliases,
@@ -195,8 +197,8 @@ const REDACTIONS: [RegExp, string][] = [
   [/\b((?:sk|pk|rk)-(?:[a-z]+-)?|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA|AIza|hf_|npm_)[A-Za-z0-9_\-]{12,}/g, `$1${MASK}`],
   // Authorization / Proxy-Authorization 头
   [/((?:Proxy-)?Authorization\s*[:=]\s*)(?:(Bearer|Basic|Token)\s+)?[^\s"',]+/gi, `$1$2 ${MASK}`],
-  // JWT
-  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]+)?/g, MASK],
+  // Check for the next segment once before searching for a JWT prefix inside a hyphenated word.
+  [/(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{4})([A-Za-z0-9_-]*?)\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]+)?/g, `$1${MASK}`],
   // URL 里的账号密码
   [/:\/\/[^\s/:@]+:[^\s/@]+@/g, `://${MASK}@`],
   [new RegExp(String.raw`${secretAssignment(`${SECRET_NAME}|authorization`)}(["'])(?:\\[^\r\n]|(?!\2)[^\\\r\n])*\2`, 'gi'), `$1$2${MASK}$2`],
@@ -209,6 +211,22 @@ export function redactSecrets(text: string, known: readonly string[] = []): stri
   for (const v of known) out = out.split(v).join(MASK)
   for (const [re, to] of REDACTIONS) out = out.replace(re, to)
   return out
+}
+
+export function redactExecOutput(stdout: string, stderr: string, known: readonly string[]): string {
+  if (!stdout || !stderr) return redactSecrets(stdout || stderr, known)
+  // Mask values spanning both streams before a format rule rewrites either fragment.
+  for (const value of known) {
+    const span = value.length - 1
+    if (span <= 0) continue
+    const left = stdout.slice(-span)
+    const right = stderr.slice(0, span)
+    const index = (left + right).indexOf(value)
+    if (index === -1) continue
+    stdout = stdout.slice(0, stdout.length - left.length + index) + MASK
+    stderr = stderr.slice(index + value.length - left.length)
+  }
+  return redactSecrets(redactSecrets(stdout, known) + redactSecrets(stderr, known), known)
 }
 
 export interface ClippedOutput {
@@ -274,11 +292,13 @@ export interface CommandStatus {
 /** 状态保留配置主名，即使主名冲突而别名成功，身份也不会随注册结果改变。 */
 export function commandStatus(cmd: SlashCommand, activeNames: readonly string[], conflicts: readonly string[], source: CommandSource = 'global'): CommandStatus {
   const configuredNames = expandNames(cmd)
-  const enabled = configuredNames.filter(n => activeNames.includes(n))
-  const occupied = configuredNames.filter(n => conflicts.includes(n))
+  const activeSet = new Set(activeNames)
+  const conflictSet = new Set(conflicts)
+  const enabled = configuredNames.filter(n => activeSet.has(n))
+  const occupied = configuredNames.filter(n => conflictSet.has(n))
   return {
     name: cmd.name, configured: true, configuredNames, activeNames: enabled, conflicts: occupied, source,
     status: enabled.length === configuredNames.length ? 'active' : enabled.length ? 'partial' : occupied.length ? 'conflict' : 'inactive',
-    entries: configuredNames.map(name => ({ name, configured: true, active: enabled.includes(name), conflict: occupied.includes(name) })),
+    entries: configuredNames.map(name => ({ name, configured: true, active: activeSet.has(name), conflict: conflictSet.has(name) })),
   }
 }

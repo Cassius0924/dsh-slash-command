@@ -45,6 +45,12 @@ test('dirty state and wire normalization preserve content', () => {
   assert.equal(isDirty({ draft: draft('review') }), true)
   assert.deepEqual(toDraft(toWire(draft('review'))), draft('review'))
 })
+test('a saved absolute shell directory keeps significant trailing whitespace', () => {
+  const cwd = '/tmp/project '
+  const shell = toDraft({ name: 'shell', description: 'shell', type: 'exec', command: 'pwd', cwd })
+  assert.equal(toWire(shell).cwd, cwd)
+  assert.equal(JSON.parse(preview(shell, '')).cwd, cwd)
+})
 const { snapshotDefinition, lineOf, outputForSnapshot } = await moduleOf('src/client/chat.tsx')
 test('snapshot metadata is not repeated as command output', () => {
   assert.equal(outputForSnapshot('cwd=/tmp\nelapsed=12ms', { exec: { cwd: '/tmp', elapsedMs: 12, exit: '0' } }), '')

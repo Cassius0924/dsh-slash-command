@@ -42,13 +42,15 @@ export const toDraft = (value: unknown): Draft => {
   }
 }
 export const aliasList = (d: Draft): string[] => d.aliases.split(',').map(s => s.trim()).filter(Boolean)
+const shellCwd = (value: string): string => value.startsWith('/') ? value : value.trim()
 export function toWire(d: Draft): Record<string, unknown> {
   const out: Record<string, unknown> = { name: d.name.trim(), aliases: aliasList(d), description: d.description, type: d.type }
   if (d.type === 'prompt') out.prompt = d.prompt
   else if (d.type === 'alias') out.target = d.target.trim()
   else {
     out.command = d.command
-    if (d.cwd.trim()) out.cwd = d.cwd.trim()
+    const cwd = shellCwd(d.cwd)
+    if (cwd) out.cwd = cwd
     if (d.timeoutMs.trim()) out.timeoutMs = Number(d.timeoutMs)
     const env = d.passEnv.split(',').map(s => s.trim()).filter(Boolean)
     if (env.length) out.passEnv = env
@@ -82,5 +84,5 @@ export function preview(d: Draft, input: string): string {
   if (d.type === 'prompt') return composePrompt(d.prompt, input)
   if (d.type === 'alias') return composeAlias(normalizeTarget(d.target), input)
   const { env, argv } = execArgs(input)
-  return JSON.stringify({ script: d.command, argv, ARGUMENTS: env.ARGUMENTS, cwd: d.cwd.trim() || 'workspace', timeoutMs: d.timeoutMs.trim() ? Number(d.timeoutMs) : 30000, passEnv: d.passEnv.split(',').map(s => s.trim()).filter(Boolean) }, null, 2)
+  return JSON.stringify({ script: d.command, argv, ARGUMENTS: env.ARGUMENTS, cwd: shellCwd(d.cwd) || 'workspace', timeoutMs: d.timeoutMs.trim() ? Number(d.timeoutMs) : 30000, passEnv: d.passEnv.split(',').map(s => s.trim()).filter(Boolean) }, null, 2)
 }
