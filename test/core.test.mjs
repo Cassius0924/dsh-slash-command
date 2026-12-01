@@ -229,6 +229,27 @@ test('redaction handles large dot-delimited output within the command response b
   `], { timeout: 2500 })
 })
 
+test('formatting large padded output completes and keeps the final diagnostic', () => {
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { formatExecResult } from './lib/core.js';
+    const result = formatExecResult({ exit: '0', stdout: 'start' + ' '.repeat(2 ** 20) + 'end\\n', stderr: '' });
+    assert.ok(result.startsWith('start'));
+    assert.ok(result.includes('[truncated]'));
+    assert.ok(result.endsWith('end'));
+  `], { timeout: 2500 })
+})
+
+test('redaction handles long field names containing repeated credential words', () => {
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { redactSecrets } from './lib/core.js';
+    const field = 'password'.repeat(30_000);
+    assert.ok(redactSecrets(field) === field);
+    assert.ok(redactSecrets(field + '=example-value') === field + '=***');
+  `], { timeout: 2500 })
+})
+
 test('passEnv: validated as env var names', () => {
   const base = { name: 'x', description: 'd', type: 'exec', command: 'gh pr list' }
   assert.deepEqual(validateConfig({ commands: [{ ...base, passEnv: ['GH_TOKEN'] }] }).commands[0].passEnv, ['GH_TOKEN'])

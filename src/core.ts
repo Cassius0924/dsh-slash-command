@@ -186,7 +186,8 @@ export function secretValues(env: NodeJS.ProcessEnv): string[] {
 
 const MASK = '***'
 const SECRET_NAME = 'api[_-]?key|secret|token|passw(?:or)?d|credential|private[_-]?key'
-const secretAssignment = (field: string): string => String.raw`(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]*(?:${field})[A-Za-z0-9_.-]*["']?\s*[:=]\s*)`
+// Check for a credential word once per field so a long field without an assignment stays linear.
+const secretAssignment = (field: string): string => String.raw`(?<![A-Za-z0-9_.-])(["']?(?=[A-Za-z0-9_.-]*?(?:${field}))[A-Za-z0-9_.-]+["']?\s*[:=]\s*)`
 const REDACTIONS: [RegExp, string][] = [
   // 私钥块
   [/-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----/g, `-----BEGIN PRIVATE KEY-----${MASK}-----END PRIVATE KEY-----`],
@@ -244,7 +245,7 @@ export interface ExecOutcome {
   captureTruncated?: boolean
 }
 
-export const execOutput = (o: ExecOutcome): ClippedOutput => clipOutput(`${o.stdout}${o.stderr}`.replace(/\s+$/, ''))
+export const execOutput = (o: ExecOutcome): ClippedOutput => clipOutput(`${o.stdout}${o.stderr}`.trimEnd())
 
 /** 元数据仅在提供时附加；旧调用的短输出/退出码格式保持不变。 */
 export function formatExecResult(o: ExecOutcome): string {
