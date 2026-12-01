@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { build } from 'esbuild'
 import { execFileSync } from 'node:child_process'
+import { readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, writeFile, readdir, rm, stat } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
@@ -176,6 +177,63 @@ test('external file edits invalidate the client revision', async t => {
   await writeFile(f.file, JSON.stringify({ commands: [command('external')] }))
   assert.equal((await f.save([], revision)).status, 409)
   assert.equal((await f.read()).commands[0].name, 'external')
+})
+
+test('a failed disk commit never runs staged commands or disables enabled projects', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  const { revision } = await f.read()
+  await writeProject(f.dir)
+  const project = await (await f.request('project?sessionId=session-1')).json()
+  await f.request('project/enable', { sessionId: 'session-1', revision: project.revision })
+  let steered = false
+  let pending
+  agent.steer = () => { steered = true }
+  const register = f.ctx.commands.register
+  f.ctx.commands.register = def => {
+    const unregister = register(def)
+    if (def.name === 'staged') {
+      pending = def.handler({ agent, rawInput: '', signal: new AbortController().signal })
+      const temporary = readdirSync(f.dir).find(name => name.endsWith('.tmp'))
+      unlinkSync(join(f.dir, temporary))
+    }
+    return unregister
+  }
+  assert.equal((await f.save([command('staged')], revision)).status, 500)
+  assert.equal((await pending).kind, 'error')
+  assert.equal(steered, false)
+  assert.deepEqual([...f.registered.keys()], ['old'])
+  assert.equal((await f.read()).revision, revision)
+  const local = f.ctx.commands.find(agent, 'local')
+  assert.equal((await local.handler({ agent, rawInput: '', signal: new AbortController().signal })).kind, 'success')
+})
+
+test('an external edit made while staging a save survives and returns a revision conflict', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  const external = JSON.stringify({ commands: [command('external')] })
+  const register = f.ctx.commands.register
+  f.ctx.commands.register = def => {
+    if (def.name === 'staged') writeFileSync(f.file, external)
+    return register(def)
+  }
+  assert.equal((await f.save([command('staged')], revision)).status, 409)
+  assert.equal(await readFile(f.file, 'utf8'), external)
+  assert.equal(f.registered.has('staged'), false)
+})
+
+test('invalid config JSON diagnostics omit the raw input', async t => {
+  const f = await fixture(t)
+  f.agent()
+  const invalid = 'oops-123'
+  await writeFile(f.file, invalid)
+  await mkdir(join(f.dir, '.dsh'))
+  await writeFile(join(f.dir, '.dsh', 'slash-commands.json'), invalid)
+  const global = await f.read()
+  const workspace = await (await f.request('project?sessionId=session-1')).json()
+  assert.match(global.errors[0].message, /invalid JSON/i)
+  assert.match(workspace.errors[0].message, /invalid JSON/i)
+  assert.doesNotMatch(JSON.stringify({ global, workspace }), /oops-123/)
 })
 
 test('workspace lookup failures return errors instead of executing in process.cwd', async t => {

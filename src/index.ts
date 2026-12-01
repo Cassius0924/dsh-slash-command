@@ -73,6 +73,10 @@ const configPath = (): string => join(process.env.DSH_HOME ?? join(homedir(), '.
 const json = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } })
 
+function parseConfig(text: string): unknown {
+  try { return JSON.parse(text) } catch { throw new Error('Invalid JSON in slash command configuration') }
+}
+
 function matchesOrigin(request: Request, origin: string): boolean {
   const url = new URL(request.url)
   if (url.origin !== 'http://dsh.internal') return origin === url.origin
@@ -203,6 +207,7 @@ export function apply(ctx: Context): void {
   let stopped = false
   let activationError: string | undefined
   let activationErrors: FieldError[] = []
+  let ownRegistryDepth = 0
   let queue: Promise<unknown> = Promise.resolve()
   const serial = <T,>(fn: () => Promise<T>): Promise<T> => {
     const next = queue.then(fn)
@@ -220,15 +225,19 @@ export function apply(ctx: Context): void {
     for (const d of disposers) d()
     disposers = []
   }
-  const registerAll = (next: SlashCommand[]): void => {
+  const registerAll = (next: SlashCommand[], isCommitted?: () => boolean): void => {
     const skipped: string[] = []
     const registered: SlashCommand[] = []
     const statuses: CommandStatus[] = []
     for (const cmd of next) {
       const names: string[] = []
       for (const n of expandNames(cmd)) {
+        const handler = historyHandler(cmd, n, 'global')
         try {
-          disposers.push(commands.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler: historyHandler(cmd, n, 'global') }))
+          disposers.push(commands.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler: inv => {
+            if (isCommitted && !isCommitted()) return { kind: 'error', text: `/${n}: configuration update in progress; retry the command` }
+            return handler(inv)
+          } }))
           names.push(n)
         } catch (e) {
           // The host has no public global-name lookup; its registration check is atomic.
@@ -247,13 +256,30 @@ export function apply(ctx: Context): void {
     activeCommands = registered
     if (skipped.length) ctx.logger.warn(`dsh-slash-command: skipped occupied names: ${skipped.map(n => '/' + n).join(', ')}`)
   }
-  const activate = (next: SlashCommand[]): void => {
-    if (stopped) throw new Error('Plugin is disposed')
-    unregisterAll()
-    try { registerAll(next) } catch (e) {
+  const replaceRegistrations = (next: SlashCommand[], isCommitted?: () => boolean): void => {
+    ownRegistryDepth++
+    try {
       unregisterAll()
-      registerAll(active)
-      throw e
+      registerAll(next, isCommitted)
+    } finally { ownRegistryDepth-- }
+  }
+  const restore = (): void => {
+    if (stopped) return
+    try { replaceRegistrations(active) } catch (e) { ctx.logger.warn(`dsh-slash-command: restore failed: ${String(e)}`) }
+  }
+  const stage = (next: SlashCommand[], text: string): (() => Promise<void>) => {
+    if (stopped) throw new Error('Plugin is disposed')
+    // The host publishes registrations immediately. Hold execution and workspace invalidation until commit.
+    let committed = false
+    try { replaceRegistrations(next, () => committed) } catch (e) { restore(); throw e }
+    return async () => {
+      committed = true
+      active = next
+      applied = text
+      activationError = undefined
+      activationErrors = []
+      registryVersion++
+      for (const agent of projects.keys()) await disableProject(agent)
     }
   }
   async function reload(): Promise<void> {
@@ -264,14 +290,10 @@ export function apply(ctx: Context): void {
         if (stopped) return
         if (text === applied) { activationError = undefined; activationErrors = []; return }
         activationErrors = []
-        const { commands: valid, errors } = validateConfig(JSON.parse(text))
+        const { commands: valid, errors } = validateConfig(parseConfig(text))
         activationErrors = errors
         if (errors.length) throw new Error(errors.map(e => e.message).join('; '))
-        activate(valid)
-        active = valid
-        applied = text
-        activationError = undefined
-        for (const agent of projects.keys()) await disableProject(agent)
+        await stage(valid, text)()
       } catch (e) {
         activationError = String(e)
         if (!activationErrors.length) activationErrors = [{ code: 'type', message: String(e) }]
@@ -296,7 +318,6 @@ export function apply(ctx: Context): void {
     dispose: () => Promise<void>
   }
   const projects = new Map<AgentFace, ProjectState>()
-  let projectRegistryDepth = 0
   let registryVersion = 0
   const agents = Reflect.get(ctx, 'agents') as { get(id: string): AgentFace | undefined }
   const projectAgent = (id: unknown): AgentFace => {
@@ -332,7 +353,7 @@ export function apply(ctx: Context): void {
       data = Buffer.concat(chunks, length)
     } finally { await handle.close() }
     const rev = digest.update(data).digest('hex')
-    try { return { cwd, path, revision: rev, ...validateConfig(JSON.parse(data.toString('utf8'))), exists: true } } catch (e) {
+    try { return { cwd, path, revision: rev, ...validateConfig(parseConfig(data.toString('utf8'))), exists: true } } catch (e) {
       return { cwd, path, revision: rev, commands: [], errors: [{ code: 'type', message: String(e) }], exists: true }
     }
   }
@@ -344,7 +365,7 @@ export function apply(ctx: Context): void {
   // Invalidate immediately because the host resolves scoped handlers before global ones.
   const on = Reflect.get(ctx, 'on') as ((event: string, listener: (payload: { agent: AgentFace }) => void) => unknown) | undefined
   if (typeof on === 'function') on.call(ctx, 'commands/change', () => {
-    if (projectRegistryDepth > 0) return
+    if (ownRegistryDepth > 0) return
     registryVersion++
     if (!projects.size) return
     void serial(async () => {
@@ -418,7 +439,7 @@ export function apply(ctx: Context): void {
             !stopped && isLive() && state !== undefined && projects.get(agent) === state && !state.stale && state.registryVersion === registryVersion
           const scope = agent.ctx!.plugin({ inject: ['commands'], apply: (inner: Context) => {
             const registry = Reflect.get(inner, 'commands') as CommandsFace
-            projectRegistryDepth++
+            ownRegistryDepth++
             try {
               for (const cmd of config.commands) {
                 const activeNames: string[] = []
@@ -444,11 +465,11 @@ export function apply(ctx: Context): void {
                 }
                 statuses.push(commandStatus(cmd, activeNames, occupied, 'workspace'))
               }
-            } finally { projectRegistryDepth-- }
+            } finally { ownRegistryDepth-- }
           } })
           const dispose = async (): Promise<void> => {
-            projectRegistryDepth++
-            try { for (const unregister of registrations) unregister() } finally { projectRegistryDepth-- }
+            ownRegistryDepth++
+            try { for (const unregister of registrations) unregister() } finally { ownRegistryDepth-- }
             await scope.dispose()
           }
           try {
@@ -498,9 +519,10 @@ export function apply(ctx: Context): void {
     fetch: async () => serial(async () => {
       try {
         const text = await readText()
-        const raw = JSON.parse(text)
+        const raw = parseConfig(text)
         const valid = validateConfig(raw)
-        const configured: unknown[] = Array.isArray(raw?.commands) ? raw.commands : []
+        const entries = (raw as { commands?: unknown } | null)?.commands
+        const configured: unknown[] = Array.isArray(entries) ? entries : []
         const statuses = configured.map((item, index) => {
           const entry = typeof item === 'object' && item !== null ? item as Record<string, unknown> : {}
           const names = Array.isArray(entry.aliases) ? entry.aliases.filter((n): n is string => typeof n === 'string') : []
@@ -510,7 +532,7 @@ export function apply(ctx: Context): void {
           const appliedCommand = cmd && active.find(c => c.name === cmd.name && JSON.stringify(c) === JSON.stringify(cmd))
           return { ...(appliedCommand ? commandStatuses.find(s => s.name === cmd!.name)! : fallback), index }
         })
-        return json(200, { ok: true, commands: Array.isArray(raw?.commands) ? raw.commands : [], revision: revision(text), activationError, activationErrors: valid.errors.length ? valid.errors : activationErrors, conflicts, activeCommands, commandStatuses: statuses })
+        return json(200, { ok: true, commands: configured, revision: revision(text), activationError, activationErrors: valid.errors.length ? valid.errors : activationErrors, conflicts, activeCommands, commandStatuses: statuses })
       } catch (e) {
         return json(500, { ok: false, errors: [{ code: 'type', message: `cannot read config: ${String(e)}` }] })
       }
@@ -531,31 +553,28 @@ export function apply(ctx: Context): void {
       if (typeof expected !== 'string') return json(428, { ok: false, errors: [{ code: 'revision', message: 'Reload configuration before saving' }] })
       return serial(async () => {
         let tmp: string | undefined
-        let activated = false
+        let rollback = false
+        const conflict = (): Response => json(409, { ok: false, errors: [{ code: 'conflict', message: 'Configuration changed; reload before saving' }] })
         try {
           const previous = await readText()
-          if (revision(previous) !== expected) return json(409, { ok: false, errors: [{ code: 'conflict', message: 'Configuration changed; reload before saving' }] })
+          if (revision(previous) !== expected) return conflict()
           const text = `${JSON.stringify({ commands: valid }, null, 2)}\n`
           await mkdir(dirname(file), { recursive: true })
           tmp = `${file}.${randomUUID()}.tmp`
           await writeFile(tmp, text, { flag: 'wx', mode: 0o600 })
-          activate(valid)
-          activated = true
+          const commit = stage(valid, text)
+          rollback = true
+          if (await readText() !== previous) return conflict()
+          if (stopped) throw new Error('Plugin is disposed')
           await rename(tmp, file)
           tmp = undefined
-          active = valid
-          applied = text
-          activationError = undefined
-          activationErrors = []
-          for (const agent of projects.keys()) await disableProject(agent)
+          rollback = false
+          await commit()
           return json(200, { ok: true, commands: valid, revision: revision(text), conflicts, activeCommands, commandStatuses, activationErrors })
         } catch (e) {
-          if (activated && !stopped) {
-            unregisterAll()
-            try { registerAll(active) } catch (restore) { ctx.logger.warn(`dsh-slash-command: restore failed: ${String(restore)}`) }
-          }
           return json(500, { ok: false, errors: [{ code: 'activation', message: String(e) }] })
         } finally {
+          if (rollback) restore()
           if (tmp) await unlink(tmp).catch(() => {})
         }
       })
