@@ -4,8 +4,9 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { constants, watch, type BigIntStats } from 'node:fs'
-import { mkdir, open, realpath, rename, writeFile, unlink, stat } from 'node:fs/promises'
+import { isUtf8 } from 'node:buffer'
+import { watch, type BigIntStats } from 'node:fs'
+import { mkdir, realpath, rename, writeFile, unlink, stat } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -13,7 +14,7 @@ import {
   commandStatus, composeAlias, composePrompt, execOutput, expandNames, formatExecResult, parseSlashLine, redactSecrets, secretValues, validateConfig,
   type CommandSource, type CommandStatus, type FieldError, type SlashCommand,
 } from './core.ts'
-import { isCommandConflict, runExec, snapshotOf, SnapshotReadError, SnapshotStore, type CommandSnapshot } from './host.ts'
+import { isCommandConflict, openRegularFile, runExec, snapshotOf, SnapshotReadError, SnapshotStore, type CommandSnapshot } from './host.ts'
 
 export const name = 'dsh-slash-command'
 export const inject = ['commands', 'connection', 'workingDirectory', 'agents']
@@ -79,16 +80,9 @@ function parseConfig(text: string): unknown {
   try { return JSON.parse(text) } catch { throw new Error('Invalid JSON in slash command configuration') }
 }
 
-async function openConfigFile(path: string) {
-  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
-  try {
-    const info = await handle.stat()
-    if (!info.isFile()) throw new Error('slash command config must be a regular file')
-    return { handle, size: info.size }
-  } catch (e) {
-    await handle.close()
-    throw e
-  }
+function decodeConfig(bytes: Buffer): string {
+  if (!isUtf8(bytes)) throw new Error('Slash command configuration must be valid UTF-8')
+  return bytes.toString('utf8')
 }
 
 const directoryId = ({ dev, ino }: BigIntStats): string => `${dev}:${ino}`
@@ -115,7 +109,7 @@ async function mutationBody(request: Request): Promise<{ data: unknown } | Respo
   try {
     const bytes = await request.arrayBuffer()
     if (bytes.byteLength > MAX_BODY) return json(413, { ok: false, errors: [{ code: 'range', message: 'body too large' }] })
-    return { data: JSON.parse(new TextDecoder().decode(bytes)) }
+    return { data: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) }
   } catch {
     return json(400, { ok: false, errors: [{ code: 'type', message: 'body is not valid JSON' }] })
   }
@@ -231,7 +225,22 @@ export function apply(ctx: Context): void {
   let stopped = false
   let activationError: string | undefined
   let activationErrors: FieldError[] = []
-  let ownRegistryDepth = 0
+  let ownRegistryEvents: number | undefined
+  const mutateRegistry = <T,>(mutate: () => T): T => {
+    const parent = ownRegistryEvents
+    ownRegistryEvents = 0
+    let expected = 0
+    try {
+      const result = mutate()
+      expected = 1
+      return result
+    } finally {
+      // Each successful host mutation emits once. A nested host observer can make additional changes.
+      const external = ownRegistryEvents > expected
+      ownRegistryEvents = parent
+      if (external) registryChanged()
+    }
+  }
   let queue: Promise<unknown> = Promise.resolve()
   const serial = <T,>(fn: () => Promise<T>): Promise<T> => {
     const next = queue.then(fn)
@@ -241,15 +250,16 @@ export function apply(ctx: Context): void {
   const revision = (text: string): string => createHash('sha256').update(text).digest('hex')
   const readText = async (): Promise<string> => {
     let opened
-    try { opened = await openConfigFile(file) } catch (e) {
+    try { opened = await openRegularFile(file) } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return '{"commands":[]}'
       throw e
     }
-    try { return await opened.handle.readFile('utf8') } finally { await opened.handle.close() }
+    try { return decodeConfig(await opened.handle.readFile()) } finally { await opened.handle.close() }
   }
   const unregisterAll = (): void => {
-    for (const d of disposers) d()
+    const registered = disposers
     disposers = []
+    for (const unregister of registered) mutateRegistry(unregister)
   }
   const registerAll = (next: SlashCommand[], isCommitted?: () => boolean): void => {
     const skipped: string[] = []
@@ -260,10 +270,15 @@ export function apply(ctx: Context): void {
       for (const n of expandNames(cmd)) {
         const handler = historyHandler(cmd, n, 'global')
         try {
-          disposers.push(commands.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler: inv => {
+          const unregister = mutateRegistry(() => commands.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler: inv => {
             if (isCommitted && !isCommitted()) return { kind: 'error', text: `/${n}: configuration update in progress; retry the command` }
             return handler(inv)
           } }))
+          if (stopped) {
+            mutateRegistry(unregister)
+            throw new Error('Plugin is disposed')
+          }
+          disposers.push(unregister)
           names.push(n)
         } catch (e) {
           // The host has no public global-name lookup; its registration check is atomic.
@@ -283,30 +298,34 @@ export function apply(ctx: Context): void {
     if (skipped.length) ctx.logger.warn(`dsh-slash-command: skipped occupied names: ${skipped.map(n => '/' + n).join(', ')}`)
   }
   const replaceRegistrations = (next: SlashCommand[], isCommitted?: () => boolean): void => {
-    ownRegistryDepth++
-    try {
-      unregisterAll()
-      registerAll(next, isCommitted)
-    } finally { ownRegistryDepth-- }
+    unregisterAll()
+    if (stopped) throw new Error('Plugin is disposed')
+    registerAll(next, isCommitted)
   }
   const restore = (): void => {
     if (stopped) return
     try { replaceRegistrations(active) } catch (e) { ctx.logger.warn(`dsh-slash-command: restore failed: ${String(e)}`) }
   }
-  const stage = (next: SlashCommand[], text: string): (() => Promise<void>) => {
+  const stage = (next: SlashCommand[], text: string) => {
     if (stopped) throw new Error('Plugin is disposed')
+    const replace = applied === undefined || conflicts.length > 0 || JSON.stringify(next) !== JSON.stringify(active)
     // The host publishes registrations immediately. Hold execution and workspace invalidation until commit.
     let committed = false
-    try { replaceRegistrations(next, () => committed) } catch (e) { restore(); throw e }
-    return async () => {
+    if (replace) {
+      try { replaceRegistrations(next, () => committed) } catch (e) { restore(); throw e }
+    }
+    const commit = async (): Promise<void> => {
       committed = true
       active = next
       applied = text
       activationError = undefined
       activationErrors = []
-      registryVersion++
-      for (const agent of projects.keys()) await disableProject(agent)
+      if (replace) {
+        registryVersion++
+        for (const agent of projects.keys()) await disableProject(agent)
+      }
     }
+    return { commit, rollback: replace ? restore : undefined }
   }
   async function reload(): Promise<void> {
     return serial(async () => {
@@ -319,7 +338,7 @@ export function apply(ctx: Context): void {
         const { commands: valid, errors } = validateConfig(parseConfig(text))
         activationErrors = errors
         if (errors.length) throw new Error(errors.map(e => e.message).join('; '))
-        await stage(valid, text)()
+        await stage(valid, text).commit()
       } catch (e) {
         activationError = String(e)
         if (!activationErrors.length) activationErrors = [{ code: 'type', message: String(e) }]
@@ -347,6 +366,7 @@ export function apply(ctx: Context): void {
   const projects = new Map<AgentFace, ProjectState>()
   let registryVersion = 0
   const agents = Reflect.get(ctx, 'agents') as { get(id: string): AgentFace | undefined }
+  const isLive = (agent: AgentFace): boolean => !!agent.session && agents.get(agent.session.id) === agent
   const projectAgent = (id: unknown): AgentFace => {
     if (typeof id !== 'string' || id.length === 0) throw new Error('sessionId is required')
     const agent = agents?.get(id)
@@ -360,7 +380,7 @@ export function apply(ctx: Context): void {
     const digest = createHash('sha256').update(cwd).update('\0').update(id).update('\0')
     let opened
     try {
-      opened = await openConfigFile(path)
+      opened = await openRegularFile(path)
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { cwd, directoryId: id, path, revision: digest.digest('hex'), commands: [], errors: [], exists: false }
       throw e
@@ -380,7 +400,7 @@ export function apply(ctx: Context): void {
       data = Buffer.concat(chunks, length)
     } finally { await handle.close() }
     const rev = digest.update(data).digest('hex')
-    try { return { cwd, directoryId: id, path, revision: rev, ...validateConfig(parseConfig(data.toString('utf8'))), exists: true } } catch (e) {
+    try { return { cwd, directoryId: id, path, revision: rev, ...validateConfig(parseConfig(decodeConfig(data))), exists: true } } catch (e) {
       return { cwd, directoryId: id, path, revision: rev, commands: [], errors: [{ code: 'type', message: String(e) }], exists: true }
     }
   }
@@ -402,9 +422,7 @@ export function apply(ctx: Context): void {
     try { await state?.dispose() } catch (e) { ctx.logger.warn(`dsh-slash-command: workspace cleanup failed: ${String(e)}`) }
   }
   // Invalidate immediately because the host resolves scoped handlers before global ones.
-  const on = Reflect.get(ctx, 'on') as ((event: string, listener: (payload: { agent: AgentFace }) => void) => unknown) | undefined
-  if (typeof on === 'function') on.call(ctx, 'commands/change', () => {
-    if (ownRegistryDepth > 0) return
+  function registryChanged(): void {
     registryVersion++
     if (!projects.size) return
     void serial(async () => {
@@ -412,6 +430,11 @@ export function apply(ctx: Context): void {
         if (state.registryVersion !== registryVersion) await disableProject(agent)
       }
     })
+  }
+  const on = Reflect.get(ctx, 'on') as ((event: string, listener: (payload: { agent: AgentFace }) => void) => unknown) | undefined
+  if (typeof on === 'function') on.call(ctx, 'commands/change', () => {
+    if (ownRegistryEvents === undefined) registryChanged()
+    else ownRegistryEvents++
   })
   if (typeof on === 'function') on.call(ctx, 'agent/disposed', ({ agent }) => {
     void serial(async () => { await disableProject(agent) })
@@ -421,11 +444,19 @@ export function apply(ctx: Context): void {
     commandStatuses: state?.commandStatuses ?? config.commands.map(c => commandStatus(c, [], [], 'workspace')),
   })
   const projectView = async (agent: AgentFace, signal: AbortSignal): Promise<Record<string, unknown>> => {
-    const config = await projectConfig(agent, signal)
-    const state = projects.get(agent)
-    const stale = !!state && (state.stale || state.registryVersion !== registryVersion)
-    if (stale) await disableProject(agent)
-    return viewProject(config, stale ? undefined : state, stale)
+    for (;;) {
+      const config = await projectConfig(agent, signal)
+      const view = await serial(async () => {
+        signal.throwIfAborted()
+        if (stopped || !isLive(agent)) throw new Error('Live session with scoped commands is required')
+        const state = projects.get(agent)
+        const stale = !!state && (state.stale || state.registryVersion !== registryVersion)
+        if (stale) await disableProject(agent)
+        else if (state && state.revision !== config.revision) return undefined
+        return viewProject(config, stale ? undefined : state, stale)
+      })
+      if (view) return view
+    }
   }
 
   connection.fetch.register({
@@ -445,12 +476,12 @@ export function apply(ctx: Context): void {
   })
   connection.fetch.register({
     path: '/api/dsh-slash-command/project', methods: ['GET'], requestBody: 'buffered',
-    fetch: async request => serial(async () => {
+    fetch: async request => {
       try {
         const agent = projectAgent(new URL(request.url).searchParams.get('sessionId'))
         return json(200, { ok: true, ...await projectView(agent, request.signal) })
       } catch (e) { return json(400, { ok: false, errors: [{ code: 'type', message: String(e) }] }) }
-    }),
+    },
   })
   for (const action of ['enable', 'disable'] as const) connection.fetch.register({
     path: `/api/dsh-slash-command/project/${action}`, methods: ['POST'], requestBody: 'buffered',
@@ -462,9 +493,10 @@ export function apply(ctx: Context): void {
         try {
           if (stopped) throw new Error('Plugin is disposed')
           const agent = projectAgent(raw?.sessionId)
+          request.signal.throwIfAborted()
           if (action === 'disable') {
             await disableProject(agent)
-            return json(200, { ok: true, ...await projectView(agent, request.signal) })
+            return json(200, { ok: true, enabled: false })
           }
           const config = await projectConfig(agent, request.signal)
           if (typeof raw?.revision !== 'string') return json(428, { ok: false, error: 'Read workspace configuration before enabling' })
@@ -478,52 +510,64 @@ export function apply(ctx: Context): void {
           await disableProject(agent)
           const registeringVersion = registryVersion
           const statuses: CommandStatus[] = []
-          const registrations: (() => void)[] = []
           let state: ProjectState | undefined
-          const isLive = (): boolean => !!agent.session && agents.get(agent.session.id) === agent
+          let scopeActive = false
           const isCurrent = (): boolean =>
-            !stopped && isLive() && state !== undefined && projects.get(agent) === state && !state.stale && state.registryVersion === registryVersion
+            !stopped && isLive(agent) && state !== undefined && projects.get(agent) === state && !state.stale && state.registryVersion === registryVersion
           const scope = agent.ctx!.plugin({ inject: ['commands'], apply: (inner: Context) => {
             const registry = Reflect.get(inner, 'commands') as CommandsFace
-            ownRegistryDepth++
-            try {
-              for (const cmd of config.commands) {
-                const activeNames: string[] = []
-                const occupied: string[] = []
-                for (const n of expandNames(cmd)) {
-                  if (commands.find(agent, n)) { occupied.push(n); continue }
-                  const handler = historyHandler(cmd, n, 'workspace')
-                  const changed: Result = { kind: 'error', text: `/${n}: workspace configuration changed; enable it again before execution` }
-                  try {
-                    registrations.push(registry.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler: async inv => {
-                      const approved = state
-                      if (!approved || !isCurrent()) return changed
-                      try { await projectConfig(inv.agent, inv.signal) } catch {
-                        inv.signal.throwIfAborted()
-                        return changed
-                      }
-                      if (!isCurrent()) return changed
-                      const invalidate = (): void => { approved.stale = true }
-                      return handler({ ...inv, workspace: { cwd: config.cwd, directoryId: config.directoryId, isCurrent, invalidate, changed } })
-                    } }))
+            inner.effect(function* () {
+              const registrations: (() => void)[] = []
+              try {
+                for (const cmd of config.commands) {
+                  const activeNames: string[] = []
+                  const occupied: string[] = []
+                  for (const n of expandNames(cmd)) {
+                    if (commands.find(agent, n)) { occupied.push(n); continue }
+                    const handler = historyHandler(cmd, n, 'workspace')
+                    const changed: Result = { kind: 'error', text: `/${n}: workspace configuration changed; enable it again before execution` }
+                    let unregister: () => void
+                    try {
+                      unregister = mutateRegistry(() => registry.register({ name: n, description: cmd.description, input: { hint: '[args]' }, handler: async inv => {
+                        const approved = state
+                        if (!approved || !isCurrent()) return changed
+                        try { await projectConfig(inv.agent, inv.signal) } catch {
+                          inv.signal.throwIfAborted()
+                          return changed
+                        }
+                        if (!isCurrent()) return changed
+                        const invalidate = (): void => { approved.stale = true }
+                        return handler({ ...inv, workspace: { cwd: config.cwd, directoryId: config.directoryId, isCurrent, invalidate, changed } })
+                      } }))
+                    } catch (e) {
+                      if (!isCommandConflict(e, n)) throw e
+                      occupied.push(n)
+                      continue
+                    }
+                    registrations.push(unregister)
                     activeNames.push(n)
-                  } catch (e) { if (isCommandConflict(e, n)) occupied.push(n); else throw e }
+                    yield unregister
+                  }
+                  statuses.push(commandStatus(cmd, activeNames, occupied, 'workspace'))
                 }
-                statuses.push(commandStatus(cmd, activeNames, occupied, 'workspace'))
+                scopeActive = true
+              } finally {
+                // Cordis runs this cleanup before the yielded disposers, including on agent unload.
+                yield () => {
+                  scopeActive = false
+                  if (state && projects.get(agent) === state) projects.delete(agent)
+                  for (const unregister of registrations) mutateRegistry(unregister)
+                }
               }
-            } finally { ownRegistryDepth-- }
+            }, 'dsh-slash-command: workspace registrations')
           } })
-          const dispose = async (): Promise<void> => {
-            ownRegistryDepth++
-            try { for (const unregister of registrations) unregister() } finally { ownRegistryDepth-- }
-            await scope.dispose()
-          }
+          const dispose = (): Promise<void> => scope.dispose()
           try {
             await scope
             const current = await projectConfig(agent, request.signal)
             request.signal.throwIfAborted()
             if (stopped) throw new Error('Plugin is disposed')
-            if (!isLive() || current.revision !== config.revision || registryVersion !== registeringVersion) {
+            if (!scopeActive || !isLive(agent) || current.revision !== config.revision || registryVersion !== registeringVersion) {
               return json(409, { ok: false, error: 'Workspace or command registry changed; read before enabling' })
             }
             state = { revision: config.revision, registryVersion: registeringVersion, stale: false, commandStatuses: statuses, dispose }
@@ -599,28 +643,32 @@ export function apply(ctx: Context): void {
       if (typeof expected !== 'string') return json(428, { ok: false, errors: [{ code: 'revision', message: 'Reload configuration before saving' }] })
       return serial(async () => {
         let tmp: string | undefined
-        let rollback = false
+        let rollback: (() => void) | undefined
         const conflict = (): Response => json(409, { ok: false, errors: [{ code: 'conflict', message: 'Configuration changed; reload before saving' }] })
         try {
+          request.signal.throwIfAborted()
           const previous = await readText()
           if (revision(previous) !== expected) return conflict()
           const text = `${JSON.stringify({ commands: valid }, null, 2)}\n`
           await mkdir(dirname(file), { recursive: true })
           tmp = `${file}.${randomUUID()}.tmp`
-          await writeFile(tmp, text, { flag: 'wx', mode: 0o600 })
-          const commit = stage(valid, text)
-          rollback = true
+          await writeFile(tmp, text, { flag: 'wx', mode: 0o600, signal: request.signal })
+          request.signal.throwIfAborted()
+          const activation = stage(valid, text)
+          rollback = activation.rollback
           if (await readText() !== previous) return conflict()
           if (stopped) throw new Error('Plugin is disposed')
+          request.signal.throwIfAborted()
           await rename(tmp, file)
           tmp = undefined
-          rollback = false
-          await commit()
+          rollback = undefined
+          await activation.commit()
           return json(200, { ok: true, commands: valid, revision: revision(text), conflicts, activeCommands, commandStatuses, activationErrors })
         } catch (e) {
+          if (request.signal.aborted) return json(400, { ok: false, errors: [{ code: 'cancelled', message: 'Save cancelled' }] })
           return json(500, { ok: false, errors: [{ code: 'activation', message: String(e) }] })
         } finally {
-          if (rollback) restore()
+          rollback?.()
           if (tmp) await unlink(tmp).catch(() => {})
         }
       })

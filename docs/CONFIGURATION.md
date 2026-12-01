@@ -50,7 +50,7 @@
 | `POST /api/dsh-slash-command/save` | 提交 `{commands, revision}`；缺版本返回 428，过期返回 409 |
 | `GET /api/dsh-slash-command/project?sessionId=…` | 读取指定活动会话的项目配置 |
 | `POST /api/dsh-slash-command/project/enable` | 提交 `{sessionId, revision}` 启用项目命令 |
-| `POST /api/dsh-slash-command/project/disable` | 提交 `{sessionId}` 停用项目命令 |
+| `POST /api/dsh-slash-command/project/disable` | 提交 `{sessionId}` 停用项目命令，返回 `{ok: true, enabled: false}`。再次启用前需读取配置 |
 | `GET /api/dsh-slash-command/snapshot?commandId=…` | 读取展示快照；有歧义时需同时提供 `sessionId` |
 
 配置文件无需写入 `revision`。版本检查协调本插件的保存请求，不提供跨进程文件锁。

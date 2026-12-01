@@ -1,13 +1,28 @@
 /** 当前宿主的窄适配面：兼容判断集中在此，不把宿主诊断散布到业务逻辑。 */
+import { isUtf8 } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { mkdir, open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { execArgs, redactSecrets, scrubEnv, type CommandSource, type ExecOutcome, type SlashCommand } from './core.ts'
 
 const LEGACY_GLOBAL_SUFFIX = " (for a per-agent variant, mount a command-injected plugin under that agent's `agent.ctx`)"
 const MAX_BUFFER = 4 * 1024 * 1024
+
+export async function openRegularFile(path: string) {
+  // Inspect the opened descriptor without waiting for a FIFO writer.
+  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) throw new Error('Expected a regular file')
+    return { handle, size: info.size }
+  } catch (e) {
+    await handle.close()
+    throw e
+  }
+}
 
 /** 当前宿主抛普通 Error；未来结构化 code 可优先使用，不接受无边界前缀匹配。 */
 export function isCommandConflict(error: unknown, name: string): boolean {
@@ -115,6 +130,21 @@ export function snapshotOf(cmd: SlashCommand, entryName: string, source: Command
 
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex')
 const identity = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512
+const count = (value: number | undefined): boolean => value !== undefined && Number.isSafeInteger(value) && value >= 0
+
+function isSnapshot(snapshot: Partial<CommandSnapshot> | null): snapshot is CommandSnapshot {
+  if (snapshot?.version !== 1 || !identity(snapshot.sessionId) || !identity(snapshot.commandId)
+    || typeof snapshot.name !== 'string' || typeof snapshot.entryName !== 'string' || typeof snapshot.description !== 'string'
+    || (snapshot.type !== 'prompt' && snapshot.type !== 'alias' && snapshot.type !== 'exec')
+    || (snapshot.source !== 'global' && snapshot.source !== 'workspace')
+    || typeof snapshot.display?.title !== 'string' || snapshot.display.mode !== snapshot.type
+    || !count(snapshot.startedAt) || (snapshot.completedAt !== undefined && !count(snapshot.completedAt))
+    || (snapshot.outcome !== undefined && snapshot.outcome !== 'success' && snapshot.outcome !== 'error')) return false
+  const exec = snapshot.exec
+  return exec === undefined || (exec !== null && typeof exec.cwd === 'string' && typeof exec.exit === 'string'
+    && typeof exec.truncated === 'boolean' && typeof exec.captureTruncated === 'boolean'
+    && count(exec.elapsedMs) && count(exec.outputBytes) && count(exec.omittedBytes))
+}
 
 export class SnapshotReadError extends Error {
   constructor(message: string, readonly status: 400 | 409 | 500) { super(message) }
@@ -141,7 +171,7 @@ export class SnapshotStore {
 
   async read(sessionId: string | undefined, commandId: string): Promise<CommandSnapshot | undefined> {
     let file: string
-    let text: string
+    let bytes: Buffer
     try {
       if (sessionId === undefined) {
         if (!identity(commandId)) throw new SnapshotReadError('Invalid snapshot identity', 400)
@@ -151,14 +181,15 @@ export class SnapshotStore {
         if (candidates.length > 1) throw new SnapshotReadError('Ambiguous commandId; supply sessionId', 409)
         file = join(directory, candidates[0]!)
       } else file = this.path(sessionId, commandId)
-      text = await readFile(file, 'utf8')
+      const { handle } = await openRegularFile(file)
+      try { bytes = await handle.readFile() } finally { await handle.close() }
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined
       throw e
     }
-    let snapshot: CommandSnapshot | null
-    try { snapshot = JSON.parse(text) as CommandSnapshot } catch { snapshot = null }
-    if (snapshot?.version !== 1 || snapshot.commandId !== commandId || !identity(snapshot.sessionId)
+    let snapshot: Partial<CommandSnapshot> | null = null
+    try { if (isUtf8(bytes)) snapshot = JSON.parse(bytes.toString('utf8')) } catch { /* Invalid records fall back to native history. */ }
+    if (!isSnapshot(snapshot) || snapshot.commandId !== commandId
       || file !== this.path(snapshot.sessionId, commandId)) throw new SnapshotReadError('Invalid snapshot record', 500)
     return snapshot
   }

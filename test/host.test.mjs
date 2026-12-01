@@ -91,9 +91,16 @@ async function fixture(t, initial = [command('old')]) {
     agent.cwd = cwd
     ctx.workingDirectory = { ensure: async a => a.cwd ?? dir }
     agent.ctx = { plugin(plugin) {
-      const registered = []
-      const dispose = async () => { for (const unregister of registered) unregister() }
-      const scope = Promise.resolve().then(() => plugin.apply({ commands: { register(def) {
+      const effects = new Set()
+      const dispose = async () => { for (const effect of effects) effect(); effects.clear() }
+      const scope = Promise.resolve().then(() => plugin.apply({ effect(fn) {
+        const nested = []
+        const cleanup = () => { for (const effect of nested.reverse()) effect() }
+        try {
+          for (const effect of fn()) { effects.delete(effect); nested.push(effect) }
+        } catch (error) { cleanup(); throw error }
+        effects.add(cleanup)
+      }, commands: { register(def) {
         if (entries.has(def.name)) throw new Error(`command "${def.name}" is already registered in this scope`)
         entries.set(def.name, def)
         emit('commands/change')
@@ -102,7 +109,7 @@ async function fixture(t, initial = [command('old')]) {
           entries.delete(def.name)
           emit('commands/change')
         }
-        registered.push(unregister)
+        effects.add(unregister)
         return unregister
       } } }))
       scope.dispose = dispose
@@ -239,6 +246,50 @@ test('an external edit made while staging a save survives and returns a revision
   assert.equal(f.registered.has('staged'), false)
 })
 
+test('a save cancelled before the disk commit restores the previous commands', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  const controller = new AbortController()
+  f.ctx.on('commands/change', () => { if (f.registered.has('staged')) controller.abort() })
+  const response = await f.routes.get('/api/dsh-slash-command/save')(new Request('http://localhost/api/dsh-slash-command/save', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, signal: controller.signal,
+    body: JSON.stringify({ commands: [command('staged')], revision }),
+  }))
+  assert.equal(response.status, 400)
+  assert.deepEqual([...f.registered.keys()], ['old'])
+  assert.equal((await f.read()).revision, revision)
+  assert.deepEqual(await readdir(f.dir), ['slash-commands.json'])
+})
+
+test('a failed save still invalidates projects when a host observer registers a command', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  const { revision } = await f.read()
+  await writeProject(f.dir)
+  const project = await (await f.request('project?sessionId=session-1')).json()
+  await f.request('project/enable', { sessionId: 'session-1', revision: project.revision })
+  const register = f.ctx.commands.register
+  f.ctx.on('commands/change', () => {
+    if (!f.registered.has('staged') || f.registered.has('local')) return
+    register({ ...command('local'), handler: () => ({ kind: 'success', text: 'host' }) })
+    const temporary = readdirSync(f.dir).find(name => name.endsWith('.tmp'))
+    unlinkSync(join(f.dir, temporary))
+  })
+  assert.equal((await f.save([command('staged')], revision)).status, 500)
+  await f.read()
+  const result = await f.ctx.commands.find(agent, 'local').handler({ agent, rawInput: '', signal: new AbortController().signal })
+  assert.equal(result.text, 'host')
+})
+
+test('disposal during a save unregisters commands whose registration is in progress', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  f.ctx.on('commands/change', () => { if (f.registered.has('staged')) f.dispose() })
+  assert.equal((await f.save([command('staged')], revision)).status, 500)
+  assert.equal(f.registered.size, 0)
+  assert.equal((await f.read()).revision, revision)
+})
+
 test('invalid config JSON diagnostics omit the raw input', async t => {
   const f = await fixture(t)
   f.agent()
@@ -251,6 +302,40 @@ test('invalid config JSON diagnostics omit the raw input', async t => {
   assert.match(global.errors[0].message, /invalid JSON/i)
   assert.match(workspace.errors[0].message, /invalid JSON/i)
   assert.doesNotMatch(JSON.stringify({ global, workspace }), /oops-123/)
+})
+
+test('malformed UTF-8 cannot activate or overwrite a configuration', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  f.agent()
+  const bytes = Buffer.concat([
+    Buffer.from('{"commands":[{"name":"next","description":"next","type":"prompt","prompt":"'),
+    Buffer.from([0xff]), Buffer.from('"}]}'),
+  ])
+  await writeProject(f.dir)
+  await writeFile(join(f.dir, '.dsh', 'slash-commands.json'), bytes)
+  await writeFile(f.file, bytes)
+  const global = await f.read()
+  assert.equal(global.ok, false)
+  assert.match(global.errors[0].message, /UTF-8/)
+  assert.equal((await f.save([command('next')], revision)).status, 500)
+  assert.deepEqual(await readFile(f.file), bytes)
+  assert.deepEqual([...f.registered.keys()], ['old'])
+  const project = await (await f.request('project?sessionId=session-1')).json()
+  assert.match(project.errors[0].message, /UTF-8/)
+  assert.equal((await f.request('project/enable', { sessionId: 'session-1', revision: project.revision })).status, 400)
+})
+
+test('mutations reject malformed UTF-8 in JSON bodies', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  const body = Buffer.from(JSON.stringify({ revision, commands: [command('next')] }))
+  body[body.indexOf('hello')] = 0xff
+  const response = await f.routes.get('/api/dsh-slash-command/save')(new Request('http://localhost/api/dsh-slash-command/save', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body,
+  }))
+  assert.equal(response.status, 400)
+  assert.equal((await f.read()).revision, revision)
 })
 
 test('workspace lookup failures return errors instead of executing in process.cwd', async t => {
@@ -386,6 +471,40 @@ test('snapshot reads distinguish invalid identities from a corrupt record', asyn
   assert.equal((await f.request('snapshot?commandId=sample&sessionId=')).status, 400)
   await writeFile(file, JSON.stringify({ ...snapshot, sessionId: 'other' }))
   assert.equal((await f.request('snapshot?commandId=sample')).status, 500)
+})
+
+test('snapshots with invalid display metadata fall back to native history', async t => {
+  const f = await fixture(t, [{ name: 'show', description: 'show', type: 'exec', command: 'pwd' }])
+  const agent = f.agent()
+  await f.read()
+  await f.registered.get('show').handler({ agent, commandId: 'sample', rawInput: '', signal: new AbortController().signal })
+  const root = join(f.dir, 'slash-command-snapshots')
+  const directory = join(root, (await readdir(root))[0])
+  const file = join(directory, (await readdir(directory))[0])
+  const snapshot = JSON.parse(await readFile(file, 'utf8'))
+  await writeFile(file, JSON.stringify({ ...snapshot, exec: { ...snapshot.exec, cwd: {} } }))
+  assert.equal((await f.request('snapshot?commandId=sample')).status, 500)
+})
+
+test('a non-regular snapshot cannot block a history request', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await f.read()
+  await f.registered.get('old').handler({ agent, commandId: 'sample', rawInput: '', signal: new AbortController().signal })
+  const root = join(f.dir, 'slash-command-snapshots')
+  const directory = join(root, (await readdir(root))[0])
+  const file = join(directory, (await readdir(directory))[0])
+  await rm(file)
+  execFileSync('mkfifo', [file])
+  const fifo = await open(file, constants.O_RDWR | constants.O_NONBLOCK)
+  const pending = f.request('snapshot?commandId=sample')
+  try {
+    const response = await Promise.race([pending, delay(500)])
+    assert.equal(response?.status, 500)
+  } finally {
+    await fifo.close()
+    await pending
+  }
 })
 
 test('snapshot storage failure does not change command execution or require invented lifecycle ids', async t => {
@@ -779,6 +898,34 @@ test('enabling an already approved workspace leaves in-flight commands current',
   assert.equal(f.ctx.commands.find(agent, 'local').handler, handler)
 })
 
+test('saving the same personal commands preserves active project commands', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  const { commands, revision } = await f.read()
+  await writeProject(f.dir)
+  const project = await (await f.request('project?sessionId=session-1')).json()
+  assert.equal((await f.request('project/enable', { sessionId: 'session-1', revision: project.revision })).status, 200)
+  const personal = f.registered.get('old')
+  const local = f.ctx.commands.find(agent, 'local')
+  const saved = await f.save(commands, revision)
+  assert.equal(saved.status, 200)
+  assert.notEqual((await saved.json()).revision, revision)
+  assert.equal(f.registered.get('old'), personal)
+  assert.equal(f.ctx.commands.find(agent, 'local'), local)
+})
+
+test('saving unchanged commands retries previously occupied entries', async t => {
+  const f = await fixture(t)
+  const { revision } = await f.read()
+  const unregister = f.ctx.commands.register(command('taken'))
+  const first = await (await f.save([command('taken')], revision)).json()
+  assert.deepEqual(first.conflicts, ['taken'])
+  unregister()
+  const second = await (await f.save(first.commands, first.revision)).json()
+  assert.deepEqual(second.conflicts, [])
+  assert.ok(f.registered.get('taken')?.handler)
+})
+
 test('host registry changes invalidate workspace handlers before queued cleanup', async t => {
   const f = await fixture(t)
   const agent = f.agent()
@@ -824,6 +971,22 @@ test('workspace enable reports a conflict if the configuration changes during re
   assert.equal(f.ctx.commands.find(agent, 'local'), undefined)
 })
 
+test('workspace enable reports a conflict if its command scope closes before approval', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await writeProject(f.dir)
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  const plugin = agent.ctx.plugin
+  agent.ctx.plugin = definition => {
+    const scope = plugin(definition)
+    return Object.assign(scope.then(scope.dispose), { dispose: scope.dispose })
+  }
+  const response = await f.request('project/enable', { sessionId: 'session-1', revision: config.revision })
+  assert.equal(response.status, 409)
+  assert.equal(f.ctx.commands.find(agent, 'local'), undefined)
+  assert.equal((await (await f.request('project?sessionId=session-1')).json()).enabled, false)
+})
+
 test('a non-regular project config cannot block reads or queued saves', { skip: process.platform === 'win32', timeout: 2000 }, async t => {
   const f = await fixture(t)
   f.agent()
@@ -838,6 +1001,38 @@ test('a non-regular project config cannot block reads or queued saves', { skip: 
   assert.equal(response.status, 400)
   assert.match((await response.json()).errors[0].message, /regular file/)
   assert.equal(saved.status, 200)
+})
+
+test('a pending workspace inspection does not hold up personal command saves', async t => {
+  const f = await fixture(t)
+  f.agent()
+  const { revision } = await f.read()
+  const blocked = deferred()
+  const entered = deferred()
+  f.ctx.workingDirectory.ensure = () => { entered.resolve(); return blocked.promise }
+  const inspection = f.request('project?sessionId=session-1')
+  await entered.promise
+  const save = f.save([command('updated')], revision)
+  try {
+    const result = await Promise.race([save, delay(500)])
+    assert.equal(result?.status, 200)
+  } finally {
+    blocked.resolve(f.dir)
+    await Promise.all([inspection, save])
+  }
+})
+
+test('disabling a project succeeds even when its workspace cannot be inspected', async t => {
+  const f = await fixture(t)
+  const agent = f.agent()
+  await writeProject(f.dir)
+  const config = await (await f.request('project?sessionId=session-1')).json()
+  assert.equal((await f.request('project/enable', { sessionId: 'session-1', revision: config.revision })).status, 200)
+  f.ctx.workingDirectory.ensure = async () => { throw new Error('directory unavailable') }
+  const disabled = await f.request('project/disable', { sessionId: 'session-1' })
+  assert.equal(disabled.status, 200)
+  assert.deepEqual(await disabled.json(), { ok: true, enabled: false })
+  assert.equal(f.ctx.commands.find(agent, 'local'), undefined)
 })
 
 test('workspace endpoints validate bodies and explicit disable removes scoped names', async t => {

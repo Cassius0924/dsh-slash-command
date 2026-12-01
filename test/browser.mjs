@@ -14,7 +14,7 @@ const server = createServer((req, res) => { res.setHeader('content-type', req.ur
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 const browser = await chromium.launch({ ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}), headless: true, args: ['--no-sandbox'] })
 const page = await browser.newPage({ viewport: { width: 1100, height: 1000 } })
-let revision = 'one', forceConflict = false, saves = 0
+let revision = 'one', forceConflict = false, saves = 0, projectEnabled = false
 let commands = [{ name: 'review', aliases: ['rv'], description: 'Review changes', type: 'prompt', prompt: 'Review $ARGUMENTS' }, { name: 'ls', aliases: [], description: 'List files', type: 'exec', command: 'ls' }]
 const payload = () => ({ ok: true, revision, commands, commandStatuses: commands.map(c => ({ name: c.name, configuredNames: [c.name, ...(c.aliases ?? [])], activeNames: c.name === 'review' ? ['rv'] : [c.name], conflicts: c.name === 'review' ? ['review'] : [], status: c.name === 'review' ? 'partial' : 'active', source: 'global' })) })
 const errors = []
@@ -28,7 +28,12 @@ await page.route('**/api/dsh-slash-command/**', async route => {
     commands = body.commands; revision += 'x'
     return route.fulfill({ json: payload() })
   }
-  return route.fulfill({ json: { ok: true, exists: false, enabled: false, commands: [], commandStatuses: [], errors: [], path: '/fixture/.dsh/slash-commands.json', revision: 'p1' } })
+  if (route.request().url().endsWith('/project/disable')) {
+    assert.deepEqual(route.request().postDataJSON(), { sessionId: 'fixture-session' })
+    projectEnabled = false
+    return route.fulfill({ json: { ok: true, enabled: false } })
+  }
+  return route.fulfill({ json: { ok: true, exists: projectEnabled, enabled: projectEnabled, commands: projectEnabled ? [commands[0]] : [], commandStatuses: [], errors: [], path: '/fixture/.dsh/slash-commands.json', revision: 'p1' } })
 })
 try {
   await page.goto(`http://127.0.0.1:${server.address().port}`)
@@ -63,6 +68,12 @@ try {
   await page.getByRole('button', { name: '读取项目配置', exact: true }).click()
   await page.getByText('此目录没有项目命令。', { exact: true }).waitFor()
   assert.equal(await page.getByRole('button', { name: '在此会话启用' }).count(), 0)
+  projectEnabled = true
+  await page.getByRole('button', { name: '读取项目配置', exact: true }).click()
+  await page.getByText('当前会话已启用', { exact: true }).waitFor()
+  await page.getByRole('button', { name: '停用项目命令', exact: true }).click()
+  await page.getByText('尚未启用', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('button', { name: '在此会话启用' }).count(), 0)
   await mkdir('artifacts/audit', { recursive: true })
   await page.screenshot({ path: 'artifacts/audit/editor-desktop.png', fullPage: true })
   await page.setViewportSize({ width: 390, height: 844 })
@@ -86,6 +97,6 @@ try {
   assert.deepEqual(commands.map(c => c.description), ['First duplicate'])
   assert.equal(saves, 3)
   assert.deepEqual(errors, [])
-  console.log('Browser checks passed: draft protection, preview, revision conflict, identity, shortcut, duplicate, draft recovery, mobile overflow, and duplicate row deletion.')
+  console.log('Browser checks passed: draft protection, preview, revision conflict, identity, shortcut, duplicate, draft recovery, mobile overflow, duplicate row deletion, and project disable.')
 } catch (e) { console.error('UI STATE:', await page.locator('body').innerText()); throw e }
 finally { await browser.close(); await new Promise(resolve => server.close(resolve)) }

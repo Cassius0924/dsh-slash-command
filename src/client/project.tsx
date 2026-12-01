@@ -19,6 +19,7 @@ function ProjectEditor({ t, sessions }: { t: T; sessions?: SessionList }): React
   const [sessionId, setSessionId] = useState('')
   const selected = useRef('')
   const [project, setProject] = useState<Project>()
+  const [disabled, setDisabled] = useState(false)
   const [busy, setBusy] = useState(false)
   const [trusted, setTrusted] = useState(false)
   const [error, setError] = useState('')
@@ -27,15 +28,17 @@ function ProjectEditor({ t, sessions }: { t: T; sessions?: SessionList }): React
     setBusy(true); setError('')
     const target = sessionId
     try {
-      const response = await fetch(`/api/dsh-slash-command/project${action ? '/' + action : '?sessionId=' + encodeURIComponent(target)}`, action ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: target, revision: project?.revision }) } : { cache: 'no-store' })
+      const response = await fetch(`/api/dsh-slash-command/project${action ? '/' + action : '?sessionId=' + encodeURIComponent(target)}`, action ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: target, revision: action === 'enable' ? project?.revision : undefined }) } : { cache: 'no-store' })
       const body = await response.json() as Project
       if (selected.current !== target) return
       if (!response.ok || !body.ok) throw new Error(body.error ?? body.errors?.map(e => e.message).join('; ') ?? `HTTP ${response.status}`)
-      setProject(body); setTrusted(false)
+      setProject(action === 'disable' ? undefined : body)
+      setDisabled(action === 'disable')
+      setTrusted(false)
     } catch (e) { if (selected.current === target) setError(String(e)) }
     finally { setBusy(false) }
   }
-  const change = (value: string): void => { selected.current = value; setSessionId(value); setProject(undefined); setTrusted(false); setError('') }
+  const change = (value: string): void => { selected.current = value; setSessionId(value); setProject(undefined); setDisabled(false); setTrusted(false); setError('') }
   return <section className="dsc-project" aria-labelledby={`${id}-title`}>
     <h3 id={`${id}-title`} className="dsc-title">{t('projectTitle')}</h3><p className="dsc-desc">{t('projectHelp')}</p>
     <label className="dsc-label" htmlFor={`${id}-session`}>{t('projectSession')}</label>
@@ -43,6 +46,7 @@ function ProjectEditor({ t, sessions }: { t: T; sessions?: SessionList }): React
       : <input id={`${id}-session`} className="dsc-input" value={sessionId} disabled={busy} onChange={e => change(e.target.value)} />}
     <button type="button" className="dsc-btn dsc-secondary" disabled={busy || !sessionId} onClick={() => { void request() }}>{busy ? t('loading') : t('projectInspect')}</button>
     {error && <p className="dsc-error" role="alert">{error}</p>}
+    {disabled && <p className="dsc-feedback" role="status">{t('projectDisabled')}</p>}
     {project && <>
       <p className="dsc-desc">{project.path}</p><p className="dsc-feedback" role="status">{project.enabled ? t('projectEnabled') : t('projectDisabled')}</p>
       {!project.exists && <p>{t('projectEmpty')}</p>}
