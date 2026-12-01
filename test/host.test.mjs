@@ -492,6 +492,19 @@ test('shell timeout remains a failure when the script traps TERM and exits clean
   assert.match(result.text, /exit=timeout\(SIG[A-Z]+\)$/)
 })
 
+test('a shell timeout settles even if a daemon still holds the output pipes', { skip: process.platform !== 'linux' }, async t => {
+  const f = await fixture(t, [
+    { name: 'daemon', description: 'daemon', type: 'exec', command: 'setsid sleep 2 & wait', timeoutMs: 250 },
+  ])
+  const agent = f.agent()
+  await f.read()
+  const result = await f.registered.get('daemon').handler({ agent, rawInput: '', signal: new AbortController().signal })
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /exit=timeout\(SIGKILL\)$/)
+  const elapsed = Number(result.text.match(/elapsed=(\d+)ms/)?.[1])
+  assert.ok(elapsed < 1500, `timeout took ${elapsed}ms`)
+})
+
 test('workspace config is opt-in, scoped, revision-checked and lower precedence than host/global', async t => {
   const f = await fixture(t)
   const agent = f.agent()

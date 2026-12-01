@@ -50,6 +50,9 @@ export function runExec(cmd: SlashCommand, rawInput: string, cwd: string, signal
           if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill('SIGKILL')
         }
       } else child.kill('SIGKILL')
+      // A daemon in another process group can still hold the write ends open.
+      child.stdout.destroy()
+      child.stderr.destroy()
     }
     const cancel = (): void => stop('cancelled')
     const timer = setTimeout(() => stop('timeout(SIGKILL)'), cmd.timeoutMs!)
