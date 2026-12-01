@@ -2,7 +2,7 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react'
 import type { LocaleKey } from './locales.ts'
 import { ProjectSection, type UseSessions } from './project.tsx'
-import { aliasList, blank, duplicateDraft, isDirty, preview, replaceDraft, toDraft, toWire, type ApiError, type CommandStatus, type Draft, type Editing } from './model.ts'
+import { aliasList, blank, duplicateDraft, editedCommandIndex, isDirty, preview, replaceDraft, toDraft, toWire, type ApiError, type CommandStatus, type Draft, type Editing } from './model.ts'
 
 type T = (key: LocaleKey, params?: Record<string, unknown>) => string
 export const CHANGED_EVENT = 'dsh-slash-command:changed'
@@ -24,7 +24,7 @@ export function SlashCommandSection({ t, useSessions }: { t: T; useSessions?: Us
   const [revision, setRevision] = useState('')
   const [statuses, setStatuses] = useState<CommandStatus[]>([])
   const [editing, setEditing] = useState<Editing | undefined>(retained?.editing)
-  const [deleting, setDeleting] = useState<string>()
+  const [deleting, setDeleting] = useState<number>()
   const [busy, setBusy] = useState(false)
   const [conflict, setConflict] = useState(false)
   const [reloadNeeded, setReloadNeeded] = useState(false)
@@ -34,7 +34,7 @@ export function SlashCommandSection({ t, useSessions }: { t: T; useSessions?: Us
   const [loadError, setLoadError] = useState<string>()
   const [activationError, setActivationError] = useState<string>()
   const [announce, setAnnounce] = useState('')
-  const [pendingSwitch, setPendingSwitch] = useState<{ next?: Editing; deleteName?: string }>()
+  const [pendingSwitch, setPendingSwitch] = useState<{ next?: Editing; deleteIndex?: number }>()
   const recoveryRevision = useRef(retained?.revision)
   const mounted = useRef(true)
   const pending = useRef(false)
@@ -66,6 +66,7 @@ export function SlashCommandSection({ t, useSessions }: { t: T; useSessions?: Us
     setBusy(true)
     setLoadError(undefined)
     setDeleting(undefined)
+    setPendingSwitch(undefined)
     try {
       const response = await fetch('/api/dsh-slash-command/read', { cache: 'no-store' })
       const body = await response.json() as Payload
@@ -92,13 +93,13 @@ export function SlashCommandSection({ t, useSessions }: { t: T; useSessions?: Us
     return () => { mounted.current = false }
   }, [])
 
-  const openEditor = (next?: Editing, deleteName?: string): void => {
+  const openEditor = (next?: Editing, deleteIndex?: number): void => {
     if (busy) return
-    if (editing && isDirty(editing)) { setPendingSwitch({ next, deleteName }); return }
-    switchEditor(next, deleteName)
+    if (editing && isDirty(editing)) { setPendingSwitch({ next, deleteIndex }); return }
+    switchEditor(next, deleteIndex)
   }
-  const switchEditor = (next?: Editing, deleteName?: string): void => {
-    setEditing(next); setDeleting(deleteName); setErrors([]); setFailure(undefined); setAnnounce(''); setPendingSwitch(undefined)
+  const switchEditor = (next?: Editing, deleteIndex?: number): void => {
+    setEditing(next); setDeleting(deleteIndex); setErrors([]); setFailure(undefined); setAnnounce(''); setPendingSwitch(undefined)
   }
   const commit = async (next: Draft[], target: number): Promise<boolean> => {
     if (pending.current || conflict) return false
@@ -130,11 +131,12 @@ export function SlashCommandSection({ t, useSessions }: { t: T; useSessions?: Us
     if (!next) { setFailure(t('originalMissing')); return }
     if (await commit(next.commands, next.index)) { setEditing(undefined); retained = undefined }
   }
-  const confirmDelete = async (name: string): Promise<void> => {
+  const confirmDelete = async (index: number): Promise<void> => {
     if (!commands || busy || conflict) return
-    if (await commit(commands.filter(c => c.name !== name), -1)) setDeleting(undefined)
+    if (await commit(commands.filter((_c, row) => row !== index), -1)) setDeleting(undefined)
   }
-  const missing = editing?.originalName !== undefined && commands !== null && !commands.some(c => c.name === editing.originalName)
+  const editingIndex = commands && editing ? editedCommandIndex(commands, editing) : -1
+  const missing = editing?.originalName !== undefined && commands !== null && editingIndex < 0
   const editor = editing && <Editor key={editing.originalName ?? 'new'} t={t} draft={editing.draft} errors={errors} busy={busy} blocked={conflict || missing}
     onChange={p => { setEditing({ ...editing, draft: { ...editing.draft, ...p } }); setErrors(es => es.filter(e => !(e.field! in p))) }}
     onCancel={() => openEditor()} onSave={() => { void saveEditing() }} />
@@ -156,32 +158,35 @@ export function SlashCommandSection({ t, useSessions }: { t: T; useSessions?: Us
     {failure && <p className="dsc-error" role="alert">{failure}</p>}
     {pendingSwitch && <div className="dsc-confirm" role="alertdialog" aria-label={t('unsavedTitle')}>
       <span>{t('unsavedText')}</span><button type="button" className="dsc-btn dsc-secondary" autoFocus onClick={() => setPendingSwitch(undefined)}>{t('keepEditing')}</button>
-      <button type="button" className="dsc-btn dsc-danger" onClick={() => switchEditor(pendingSwitch.next, pendingSwitch.deleteName)}>{t('discard')}</button>
+      <button type="button" className="dsc-btn dsc-danger" onClick={() => switchEditor(pendingSwitch.next, pendingSwitch.deleteIndex)}>{t('discard')}</button>
     </div>}
     {missing && <div className="dsc-notice" role="alert"><span>{t('originalMissing')}</span><button className="dsc-btn dsc-secondary" type="button" disabled={busy} onClick={() => setEditing(editing ? { draft: editing.draft } : undefined)}>{t('saveAsNew')}</button></div>}
     {commands && <div className="dsc-body">
       {commands.length === 0 && !editing && <p className="dsc-desc">{t('empty')}</p>}
-      <ul className="dsc-rows">{commands.map(c => {
-        const open = editing?.originalName === c.name
-        const status = statuses.find(s => s.name === c.name)
-        return <li key={c.name} className="dsc-card">
+      <ul className="dsc-rows">{commands.map((c, index) => {
+        const open = editingIndex === index
+        const status = statuses[index]
+        return <li key={`${index}:${c.name}`} className="dsc-card">
           <div className="dsc-head"><span className="dsc-identity">
-            {[c.name, ...aliasList(c)].map(n => <code key={n} className={n === c.name ? 'dsc-name' : 'dsc-tag'} data-conflict={status?.conflicts.includes(n) || undefined}>/{n}</code>)}
+            {[c.name, ...aliasList(c)].map((n, entry) => <code key={entry} className={entry === 0 ? 'dsc-name' : 'dsc-tag'} data-conflict={status?.conflicts.includes(n) || undefined}>/{n}</code>)}
             <span className="dsc-tag">{t(`type.${c.type}`)}</span>
             <span className="dsc-tag" data-status={status?.status ?? 'inactive'}>{t(`status.${status?.status ?? 'inactive'}`)}</span>
           </span>
-          {!open && deleting !== c.name && <span className="dsc-actions">
-            <button type="button" className="dsc-btn dsc-secondary dsc-compact" disabled={busy} aria-label={t('editOf', { name: c.name })} onClick={() => openEditor({ originalName: c.name, original: c, draft: c })}>{t('edit')}</button>
+          {!open && deleting !== index && <span className="dsc-actions">
+            <button type="button" className="dsc-btn dsc-secondary dsc-compact" disabled={busy} aria-label={t('editOf', { name: c.name })} onClick={() => {
+              const originalIndex = commands.some((other, row) => row !== index && other.name === c.name) ? index : undefined
+              openEditor({ originalName: c.name, originalIndex, original: c, draft: c })
+            }}>{t('edit')}</button>
             <button type="button" className="dsc-btn dsc-secondary dsc-compact" disabled={busy} aria-label={t('duplicateOf', { name: c.name })} onClick={() => openEditor({ draft: duplicateDraft(c, commands) })}>{t('duplicate')}</button>
-            <button type="button" className="dsc-btn dsc-danger dsc-compact" disabled={busy} aria-label={t('deleteOf', { name: c.name })} onClick={() => openEditor(undefined, c.name)}>{t('delete')}</button>
+            <button type="button" className="dsc-btn dsc-danger dsc-compact" disabled={busy} aria-label={t('deleteOf', { name: c.name })} onClick={() => openEditor(undefined, index)}>{t('delete')}</button>
           </span>}</div>
           {!open && <p className="dsc-desc">{c.description}</p>}
           {status?.conflicts.length ? <p className="dsc-warn">{t('nameConflicts', { names: status.conflicts.map(n => '/' + n).join(', ') })}</p> : null}
           {status && <p className="dsc-desc">{t('activeNames', { names: status.activeNames.map(n => '/' + n).join(', ') || t('none') })}</p>}
-          {deleting === c.name && <div className="dsc-confirm" role="alertdialog" aria-label={t('deleteOf', { name: c.name })}>
+          {deleting === index && <div className="dsc-confirm" role="alertdialog" aria-label={t('deleteOf', { name: c.name })}>
             <span>{t('deleteConfirm', { name: c.name })}</span>
             <button type="button" className="dsc-btn dsc-secondary" disabled={busy} autoFocus onClick={() => setDeleting(undefined)}>{t('cancel')}</button>
-            <button type="button" className="dsc-btn dsc-danger" disabled={busy || conflict} onClick={() => { void confirmDelete(c.name) }}>{t('delete')}</button>
+            <button type="button" className="dsc-btn dsc-danger" disabled={busy || conflict} onClick={() => { void confirmDelete(index) }}>{t('delete')}</button>
           </div>}
           {open && editor}
         </li>

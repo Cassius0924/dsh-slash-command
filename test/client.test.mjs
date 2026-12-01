@@ -15,6 +15,18 @@ test('editor resolves original command identity after reordering', () => {
   assert.equal(result.commands[1].description, 'updated')
   assert.equal(replaceDraft([b], { originalName: 'a', draft: a }), undefined)
 })
+test('editing one of two rows with the same name preserves the other row', () => {
+  const first = draft('repeat')
+  const second = { ...first, description: 'second row' }
+  const editing = { originalName: 'repeat', originalIndex: 1, original: second, draft: { ...second, name: 'renamed' } }
+  assert.deepEqual(replaceDraft([first, second], editing).commands, [first, editing.draft])
+  assert.deepEqual(replaceDraft([second, first], editing).commands, [editing.draft, first])
+  assert.equal(replaceDraft([first], editing), undefined)
+})
+test('malformed config values still produce editable drafts', () => {
+  const invalid = { toString: null }
+  assert.deepEqual(toDraft({ name: invalid, description: invalid, aliases: [invalid], passEnv: [invalid] }), blank())
+})
 test('duplicate chooses an unused name and does not duplicate aliases', () => {
   const a = { ...draft('review'), aliases: 'rv, review-copy' }
   assert.equal(duplicateDraft(a, [a]).name, 'review-copy-2')

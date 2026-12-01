@@ -70,6 +70,22 @@ try {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
   assert.deepEqual(errors, [])
   assert.equal(saves, 2)
-  console.log('Browser checks passed: status, draft protection, preview, revision conflict, identity, shortcut, duplicate, draft recovery, mobile overflow.')
+  await page.getByRole('button', { name: '取消', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: '放弃修改' }).click()
+  commands = [
+    { name: 'repeat', type: 'prompt', description: 'First duplicate', prompt: 'first' },
+    { name: 'repeat', type: 'prompt', description: 'Second duplicate', prompt: 'second' },
+  ]
+  revision = 'duplicates'
+  await page.evaluate(() => window.remount())
+  await page.getByRole('button', { name: '删除 /repeat' }).nth(1).click()
+  const confirmation = page.getByRole('alertdialog')
+  assert.equal(await confirmation.count(), 1)
+  await confirmation.getByRole('button', { name: '删除', exact: true }).click()
+  await page.getByText(/已保存 ·/).waitFor()
+  assert.deepEqual(commands.map(c => c.description), ['First duplicate'])
+  assert.equal(saves, 3)
+  assert.deepEqual(errors, [])
+  console.log('Browser checks passed: draft protection, preview, revision conflict, identity, shortcut, duplicate, draft recovery, mobile overflow, and duplicate row deletion.')
 } catch (e) { console.error('UI STATE:', await page.locator('body').innerText()); throw e }
 finally { await browser.close(); await new Promise(resolve => server.close(resolve)) }

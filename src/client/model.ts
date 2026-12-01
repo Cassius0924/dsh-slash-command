@@ -23,20 +23,23 @@ export interface CommandStatus {
 }
 export interface Editing {
   originalName?: string
+  originalIndex?: number
   original?: Draft
   draft: Draft
 }
 export const blank = (): Draft => ({ name: '', aliases: '', description: '', type: 'prompt', prompt: '', target: '', command: '', cwd: '', timeoutMs: '', passEnv: '' })
+const fieldText = (value: unknown): string => typeof value === 'string' ? value : ''
+const listText = (value: unknown): string => Array.isArray(value) ? value.map(fieldText).filter(Boolean).join(', ') : ''
 export const toDraft = (value: unknown): Draft => {
   const c = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
-  return ({
-  name: String(c.name ?? ''), aliases: Array.isArray(c.aliases) ? c.aliases.join(', ') : '',
-  description: String(c.description ?? ''), type: c.type === 'exec' || c.type === 'alias' ? c.type : 'prompt',
-  prompt: String(c.prompt ?? ''), target: String(c.target ?? ''), command: String(c.command ?? ''),
-  cwd: c.cwd === undefined || c.cwd === 'workspace' ? '' : String(c.cwd),
-  timeoutMs: c.timeoutMs === undefined || c.timeoutMs === 30000 ? '' : String(c.timeoutMs),
-  passEnv: Array.isArray(c.passEnv) ? c.passEnv.join(', ') : '',
-  })
+  return {
+    name: fieldText(c.name), aliases: listText(c.aliases),
+    description: fieldText(c.description), type: c.type === 'exec' || c.type === 'alias' ? c.type : 'prompt',
+    prompt: fieldText(c.prompt), target: fieldText(c.target), command: fieldText(c.command),
+    cwd: c.cwd === 'workspace' ? '' : fieldText(c.cwd),
+    timeoutMs: typeof c.timeoutMs === 'number' && c.timeoutMs !== 30000 ? String(c.timeoutMs) : fieldText(c.timeoutMs),
+    passEnv: listText(c.passEnv),
+  }
 }
 export const aliasList = (d: Draft): string[] => d.aliases.split(',').map(s => s.trim()).filter(Boolean)
 export function toWire(d: Draft): Record<string, unknown> {
@@ -53,9 +56,17 @@ export function toWire(d: Draft): Record<string, unknown> {
   return out
 }
 export const isDirty = (e: Editing): boolean => JSON.stringify(e.draft) !== JSON.stringify(e.original ?? blank())
-/** Resolve against the latest list; an externally removed command must be explicitly saved as a new item. */
+export function editedCommandIndex(commands: Draft[], e: Editing): number {
+  if (e.originalName === undefined) return -1
+  const matches = commands.flatMap((command, index) => command.name === e.originalName ? [index] : [])
+  if (e.originalIndex === undefined && matches.length === 1) return matches[0]!
+  // Hand-edited config can contain duplicate names. Use the original values to find a row after reordering.
+  const original = JSON.stringify(e.original)
+  if (e.originalIndex !== undefined && matches.includes(e.originalIndex) && JSON.stringify(commands[e.originalIndex]) === original) return e.originalIndex
+  return matches.find(index => JSON.stringify(commands[index]) === original) ?? -1
+}
 export function replaceDraft(commands: Draft[], e: Editing): { commands: Draft[]; index: number } | undefined {
-  const index = e.originalName === undefined ? commands.length : commands.findIndex(c => c.name === e.originalName)
+  const index = e.originalName === undefined ? commands.length : editedCommandIndex(commands, e)
   if (index < 0) return undefined
   const next = [...commands]
   next[index] = e.draft
