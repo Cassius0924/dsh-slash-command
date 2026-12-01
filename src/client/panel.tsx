@@ -1,4 +1,3 @@
-/** Settings editor; draft identity stays attached to a command name across list refreshes. */
 import { useEffect, useId, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react'
 import type { LocaleKey } from './locales.ts'
 import { ProjectSection, type UseSessions } from './project.tsx'
@@ -128,7 +127,7 @@ export function SlashCommandSection({ t, useSessions }: { t: T; useSessions?: Us
   const saveEditing = async (): Promise<void> => {
     if (!commands || !editing || busy || conflict) return
     const next = replaceDraft(commands, editing)
-    if (!next) { setFailure(t('originalMissing')); return }
+    if (!next) { setFailure(t('originalChanged')); return }
     if (await commit(next.commands, next.index)) { setEditing(undefined); retained = undefined }
   }
   const confirmDelete = async (index: number): Promise<void> => {
@@ -136,8 +135,8 @@ export function SlashCommandSection({ t, useSessions }: { t: T; useSessions?: Us
     if (await commit(commands.filter((_c, row) => row !== index), -1)) setDeleting(undefined)
   }
   const editingIndex = commands && editing ? editedCommandIndex(commands, editing) : -1
-  const missing = editing?.originalName !== undefined && commands !== null && editingIndex < 0
-  const editor = editing && <Editor key={editing.originalName ?? 'new'} t={t} draft={editing.draft} errors={errors} busy={busy} blocked={conflict || missing}
+  const originalChanged = editing?.originalName !== undefined && commands !== null && editingIndex < 0
+  const editor = editing && <Editor key={editing.originalName ?? 'new'} t={t} draft={editing.draft} errors={errors} busy={busy} blocked={conflict || originalChanged}
     onChange={p => { setEditing({ ...editing, draft: { ...editing.draft, ...p } }); setErrors(es => es.filter(e => !(e.field! in p))) }}
     onCancel={() => openEditor()} onSave={() => { void saveEditing() }} />
 
@@ -160,7 +159,7 @@ export function SlashCommandSection({ t, useSessions }: { t: T; useSessions?: Us
       <span>{t('unsavedText')}</span><button type="button" className="dsc-btn dsc-secondary" autoFocus onClick={() => setPendingSwitch(undefined)}>{t('keepEditing')}</button>
       <button type="button" className="dsc-btn dsc-danger" onClick={() => switchEditor(pendingSwitch.next, pendingSwitch.deleteIndex)}>{t('discard')}</button>
     </div>}
-    {missing && <div className="dsc-notice" role="alert"><span>{t('originalMissing')}</span><button className="dsc-btn dsc-secondary" type="button" disabled={busy} onClick={() => setEditing(editing ? { draft: editing.draft } : undefined)}>{t('saveAsNew')}</button></div>}
+    {originalChanged && <div className="dsc-notice" role="alert"><span>{t('originalChanged')}</span><button className="dsc-btn dsc-secondary" type="button" disabled={busy} onClick={() => setEditing(editing ? { draft: editing.draft } : undefined)}>{t('saveAsNew')}</button></div>}
     {commands && <div className="dsc-body">
       {commands.length === 0 && !editing && <p className="dsc-desc">{t('empty')}</p>}
       <ul className="dsc-rows">{commands.map((c, index) => {
@@ -191,7 +190,7 @@ export function SlashCommandSection({ t, useSessions }: { t: T; useSessions?: Us
           {open && editor}
         </li>
       })}</ul>
-      {(editing && (editing.originalName === undefined || missing)) && editor}
+      {(editing && (editing.originalName === undefined || originalChanged)) && editor}
       {!editing && <button type="button" className="dsc-btn dsc-add" disabled={busy} onClick={() => openEditor({ draft: blank() })}>{t('add')}</button>}
       <p className="dsc-desc">{t('shortcuts')}</p>
     </div>}

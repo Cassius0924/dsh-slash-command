@@ -108,7 +108,20 @@ try {
   await page.getByText(/已保存 ·/).waitFor()
   assert.equal(commands[0].target, '/review\nupdated')
   assert.equal(saves, 4)
+
+  await page.getByRole('button', { name: '编辑 /forward', exact: true }).click()
+  await page.getByLabel('描述', { exact: true }).fill('Kept draft')
+  forceConflict = true
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  commands[0] = { ...commands[0], target: '/review external' }
+  revision = 'external-alias'
+  await page.getByRole('button', { name: '加载最新列表' }).click()
+  await page.getByRole('button', { name: '作为新命令编辑' }).waitFor()
+  assert.ok(await page.getByRole('button', { name: '保存', exact: true }).isDisabled())
+  assert.equal(await page.getByLabel('描述', { exact: true }).inputValue(), 'Kept draft')
+  assert.equal(commands[0].target, '/review external')
+  assert.equal(saves, 5)
   assert.deepEqual(errors, [])
-  console.log('Browser checks passed: draft protection, preview, revision conflict, identity, shortcut, duplicate, draft recovery, mobile overflow, duplicate row deletion, project disable, and multiline alias editing.')
+  console.log('Browser checks passed: draft protection, preview, revision conflict, identity, shortcut, duplicate, draft recovery, mobile overflow, duplicate row deletion, project disable, multiline alias editing, and concurrent row edits.')
 } catch (e) { console.error('UI STATE:', await page.locator('body').innerText()); throw e }
 finally { await browser.close(); await new Promise(resolve => server.close(resolve)) }

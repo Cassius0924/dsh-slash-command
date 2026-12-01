@@ -61,8 +61,8 @@ export const isDirty = (e: Editing): boolean => JSON.stringify(e.draft) !== JSON
 export function editedCommandIndex(commands: Draft[], e: Editing): number {
   if (e.originalName === undefined) return -1
   const matches = commands.flatMap((command, index) => command.name === e.originalName ? [index] : [])
-  if (e.originalIndex === undefined && matches.length === 1) return matches[0]!
-  // Hand-edited config can contain duplicate names. Use the original values to find a row after reordering.
+  if (e.original === undefined) return matches.length === 1 ? matches[0]! : -1
+  // Match the original values so a retained draft cannot overwrite a newer edit after a refresh.
   const original = JSON.stringify(e.original)
   if (e.originalIndex !== undefined && matches.includes(e.originalIndex) && JSON.stringify(commands[e.originalIndex]) === original) return e.originalIndex
   return matches.find(index => JSON.stringify(commands[index]) === original) ?? -1

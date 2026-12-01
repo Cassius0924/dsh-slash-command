@@ -23,6 +23,13 @@ test('editing one of two rows with the same name preserves the other row', () =>
   assert.deepEqual(replaceDraft([second, first], editing).commands, [editing.draft, first])
   assert.equal(replaceDraft([first], editing), undefined)
 })
+test('a retained draft cannot overwrite a newer edit to the same command', () => {
+  const original = draft('review')
+  const latest = { ...original, prompt: 'Inspect tests' }
+  const editing = { originalName: original.name, original, draft: { ...original, description: 'My draft' } }
+  assert.equal(replaceDraft([latest], editing), undefined)
+  assert.deepEqual(replaceDraft([draft('other'), original], editing).commands[1], editing.draft)
+})
 test('malformed config values still produce editable drafts', () => {
   const invalid = { toString: null }
   assert.deepEqual(toDraft({ name: invalid, description: invalid, aliases: [invalid], passEnv: [invalid] }), blank())
